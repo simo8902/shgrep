@@ -73,6 +73,10 @@ enum class SearchArgsOperationChoice {
     value_5 SHGREP_CONTRACT(WireName{"references"}),
     value_6 SHGREP_CONTRACT(WireName{"hover"}),
     value_7 SHGREP_CONTRACT(WireName{"text"}),
+    // Call hierarchy and flow: routed to lsp_query by run_unlocked, listed here so argument normalization accepts them.
+    value_8 SHGREP_CONTRACT(WireName{"incoming_calls"}),
+    value_9 SHGREP_CONTRACT(WireName{"outgoing_calls"}),
+    value_10 SHGREP_CONTRACT(WireName{"trace_flow"}),
 };
 
 enum class SearchArgsOutputChoice {
@@ -201,7 +205,43 @@ enum class LspHelpArgsFormatChoice {
     value_1 SHGREP_CONTRACT(WireName{"json"}),
 };
 
-struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"search", "Navigate live code through LSP: symbols, definition/declaration/type_definition, implementation, references, or hover. Bodies are opt-in; no LSP output cap. Lua, XML, C/C++, Rust, Python and C# (with the .NET 10+ SDK) work out of the box; .shgrep/lsp.json adds or overrides servers. Semantic operations require LSP. Text/byte searches can read all file types without a server. Semantic fallback remains explicit. operation=text requires intent (the task in words): built-in BM25 always ranks the hunks (at most 3 per file) and the best 10 return, with a note on how many were left out. An optional reranker (off unless SHGREP_RERANK_PORT is set), when running, only reorders the top ones; without it BM25 order is final. For every reference to a symbol use operation=references. Text searches skip programming/XML files before reading; explicit fallback cannot bypass a working server.", 0, false, 0}) SearchArgs {
+struct SHGREP_CONTRACT(Record{}) ReadWindowArgs {
+    SHGREP_CONTRACT(Field{"{\"description\":\"A window's own file; the call's path when omitted.\"}", false})
+    std::optional<std::string> path;
+    SHGREP_CONTRACT(Field{"{\"description\":\"First line, from 1.\"}", true})
+    std::optional<int64_t> offset;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Number of lines to read.\"}", true})
+    std::optional<int64_t> limit;
+};
+
+struct SHGREP_CONTRACT(Record{}) SearchQueryArgs {
+    SHGREP_CONTRACT(Field{"{\"description\":\"Task in words. Overrides the shared batch intent.\"}", false})
+    std::optional<std::string> intent;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Regex or literal pattern.\"}", true})
+    std::optional<std::string> pattern;
+    SHGREP_CONTRACT(Field{"{\"description\":\"File or folder; default the first configured root.\"}", false})
+    std::optional<std::string> path;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Globs of files or dirs to skip; a matching dir is not entered: \\\"third_party\\\".\"}", false})
+    std::optional<std::vector<std::string>> exclude;
+    SHGREP_CONTRACT(Field{"{\"description\":\"File globs, for example [\\\"*.cs\\\"].\"}", false})
+    std::optional<std::vector<std::string>> include;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Default regex.\"}", false})
+    std::optional<EnumText<SearchArgsModeChoice>> mode;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Ignore case.\"}", false})
+    std::optional<bool> case_insensitive;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Whole words.\"}", false})
+    std::optional<bool> word;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Lines on each side of a match, 0-100; default 2.\"}", false})
+    std::optional<int64_t> context_lines;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Match limit, 1-100; default 8. A byte cap also applies.\"}", false})
+    std::optional<int64_t> max_results;
+    SHGREP_CONTRACT(Field{"{\"description\":\"lines (default), files, files_without_match, count, or json.\"}", false})
+    std::optional<EnumText<SearchArgsOutputChoice>> output;
+    SHGREP_CONTRACT(Field{"{\"description\":\"This query only: matches in scan order instead of ranked hunks. exhaustive beside queries applies to every query.\"}", false})
+    std::optional<bool> exhaustive;
+};
+
+struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"search", "Navigate live code through LSP: symbols, definition/declaration/type_definition, implementation, references, or hover. Bodies are opt-in; no LSP output cap. Lua, XML, C/C++, Rust, Python and C# (with the .NET 10+ SDK) work out of the box; .shgrep/lsp.json adds or overrides servers. Semantic operations require LSP. Text/byte searches can read all file types without a server. Semantic fallback remains explicit. Code text lookups require intent by default (the task in words): built-in BM25 then ranks the hunks (at most 3 per file) and the best 10 return, and the other matched lines follow one line each, grouped by file; exhaustive=true requests scan order. An optional reranker (off unless SHGREP_RERANK_PORT is set), when running, only reorders the top ones; without it BM25 order is final. For every reference to a symbol use operation=references. Text searches skip programming/XML files before reading; explicit fallback cannot bypass a working server.", 0, false, 0}) SearchArgs {
     SHGREP_CONTRACT(Field{"{\"description\":\"Lines after matches.\"}", false})
     std::optional<int64_t> after_lines;
     SHGREP_CONTRACT(Field{"{\"description\":\"For semantic search, permit labeled whole-word text matches when LSP fails and a name can be determined; these are not semantic results. Has no effect on ordinary text or byte searches. Default false.\"}", false})
@@ -222,13 +262,13 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"search", "Navigate live c
     std::optional<int64_t> context_bytes;
     SHGREP_CONTRACT(Field{"{\"description\":\"Lines around matches, 0-100.\"}", false})
     std::optional<int64_t> context_lines;
-    SHGREP_CONTRACT(Field{"{\"description\":\"Child depth from each symbol hit, default 0; -1 all.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Child depth from each symbol hit, default 0; -1 all. operation=trace_flow uses it as the hop limit, 1-8, default 4.\"}", false})
     std::optional<int64_t> depth;
     SHGREP_CONTRACT(Field{"{\"description\":\"Globs of files or dirs to skip; a matching dir is not entered: \\\"third_party\\\".\"}", false})
     std::optional<std::vector<std::string>> exclude;
     SHGREP_CONTRACT(Field{"{\"description\":\"LSP kinds to exclude.\"}", false})
     std::optional<std::vector<int64_t>> exclude_kinds;
-    SHGREP_CONTRACT(Field{"{\"description\":\"Text search: return every match in scan order without intent (renames, impact checks); large output is saved to a file with an inline preview. Not with intent. Default false.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Text search: return every match in scan order (renames, impact checks); large output is saved to a file with an inline preview. Intent does not reorder the full scan. An oversized named REPL search can use it to rank preview lines. Default false.\"}", false})
     std::optional<bool> exhaustive;
     SHGREP_CONTRACT(Field{"{\"description\":\"Extensions to keep: [\\\"cpp\\\", \\\"h\\\"].\"}", false})
     std::optional<std::vector<std::string>> extensions;
@@ -248,7 +288,7 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"search", "Navigate live c
     std::optional<std::vector<int64_t>> include_kinds;
     SHGREP_CONTRACT(Field{"{\"description\":\"Trigram index opens only candidate files; results equal a plain scan. Default true unless --no-live-index.\"}", false})
     std::optional<bool> index;
-    SHGREP_CONTRACT(Field{"{\"description\":\"Required for operation=text: the task in words, to locate where something is. Built-in BM25 always ranks the hunks (at most 3 per file) and the best 10 return; an optional reranker (off unless SHGREP_RERANK_PORT is set), when running, only reorders the top ones. A note says how many were left out.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Required by default for code text lookups except counts and exhaustive scans: the task in words, to locate where something is. Built-in BM25 then ranks the hunks (at most 3 per file) and the best 10 return, or up to max_results (at most 100) when it is larger; an optional reranker (off unless SHGREP_RERANK_PORT is set), when running, only reorders the top ones. The other matched lines follow one line each, grouped by file. Empty compound-name searches can include related source lines alongside zero exact matches.\"}", false})
     std::optional<std::string> intent;
     SHGREP_CONTRACT(Field{"{\"description\":\"Lines matching no pattern (not json).\"}", false})
     std::optional<bool> invert;
@@ -262,7 +302,7 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"search", "Navigate live c
     std::optional<int64_t> max_file_bytes;
     SHGREP_CONTRACT(Field{"{\"description\":\"Optional line window; default 0 shows whole lines.\"}", false})
     std::optional<int64_t> max_line_bytes;
-    SHGREP_CONTRACT(Field{"{\"description\":\"Optional per-file match limit; default unlimited.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Optional per-file match limit; default unlimited, ranked searches 3 hunks per file. A value given here is the ranked cap too, higher or lower.\"}", false})
     std::optional<int64_t> max_matches_per_file;
     SHGREP_CONTRACT(Field{"{\"description\":\"Optional byte cap, 512-1048576; default unlimited.\"}", false})
     std::optional<int64_t> max_output_bytes;
@@ -278,6 +318,10 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"search", "Navigate live c
     std::optional<bool> no_ignore;
     SHGREP_CONTRACT(Field{"{\"description\":\"Default symbols via LSP. text uses live grep; its text filters and budgets apply only there.\"}", false})
     std::optional<EnumText<SearchArgsOperationChoice>> operation;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Call hierarchy direction: incoming (who calls the symbol) or outgoing (what it calls); callers/backward/up and callees/forward/down are accepted too. Only for operation=trace_flow and the call-hierarchy operations.\"}", false})
+    std::optional<std::string> direction;
+    SHGREP_CONTRACT(Field{"{\"description\":\"operation=trace_flow only: the symbol the chain has to reach, such as VulkanSwapchain::Recreate. The reply is then one ordered path from the entry to the target, every step carrying the call site that proves it; found=false reports how far the walk got instead.\"}", false})
+    std::optional<std::string> target;
     SHGREP_CONTRACT(Field{"{\"description\":\"lines (default, grouped by file; over 50 matches start with the busiest files), files (cheapest), files_without_match, count, json (byte offsets).\"}", false})
     std::optional<EnumText<SearchArgsOutputChoice>> output;
     SHGREP_CONTRACT(Field{"{\"description\":\"File or folder to limit text search or symbols to; other navigation needs a file. Omit for all workspaces.\"}", false})
@@ -290,6 +334,8 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"search", "Navigate live c
     std::optional<std::string> pattern;
     SHGREP_CONTRACT(Field{"{\"description\":\"Text: up to 1000 in one pass. LSP: symbol name paths with optional #kind hints; plain generic type names match generic symbols.\"}", false})
     std::optional<std::vector<std::string>> patterns;
+    SHGREP_CONTRACT(Field{"{\"description\":\"1-8 independent text searches with compact, capped results. Top-level intent, path, include, exclude, mode, case_insensitive, word, context_lines, max_results and output are defaults each query can override; also accepts timeout_ms, max_output_bytes and exhaustive.\"}", false})
+    std::optional<std::vector<SearchQueryArgs>> queries;
     SHGREP_CONTRACT(Field{"{\"description\":\"Absolute files or folders inside configured roots. Default: the workspace (first root) only.\"}", false})
     std::optional<std::vector<std::string>> roots;
     SHGREP_CONTRACT(Field{"{\"description\":\"Also open binary-extension files.\"}", false})
@@ -351,6 +397,25 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"search_bytes", "Search ra
     std::optional<std::vector<std::string>> types;
 };
 
+struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"investigate", "Find evidence for a question in words. Search code names first when given, and rank matches by the question. Use search for a known pattern, view for nearby lines, or expand for more evidence from one file.", 0, false, 13}) InvestigateArgs {
+    SHGREP_CONTRACT(Field{"{\"description\":\"Substring of a path already in the pack: returns that file's hunks, up to 8, instead of the ranked ones.\"}", false})
+    std::optional<std::string> expand;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Hunks per file; default 2, 1-20.\"}", false})
+    std::optional<int64_t> max_matches_per_file;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Pack byte cap, 512-1048576; default 8000.\"}", false})
+    std::optional<int64_t> max_output_bytes;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Hunks in the pack; default 8, 1-200.\"}", false})
+    std::optional<int64_t> max_results;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Substring of the relative path.\"}", false})
+    std::optional<std::string> path_filter;
+    SHGREP_CONTRACT(Field{"{\"description\":\"The task in words; its words become the search terms. Omit with view or callers.\"}", false})
+    std::optional<std::string> question;
+    SHGREP_CONTRACT(Field{"{\"description\":\"A symbol name path from the pack (Class/Method, Name). Return up to 10 incoming callers from the language server, including call sites when available.\"}", false})
+    std::optional<std::string> callers;
+    SHGREP_CONTRACT(Field{"{\"description\":\"path:line, or path. Returns 60 lines around that line instead of a search: the viewer step of SWE-agent's interface.\"}", false})
+    std::optional<std::string> view;
+};
+
 struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"find_files", "Find live files by name/path, configured LSP source files, or files containing symbol hits. Use list_dir for folder or symbol overviews.", 0, false, 2}) FindFilesArgs {
     SHGREP_CONTRACT(Field{"{\"description\":\"Symbol searches only: explicitly permit text fallback after LSP failure. Default false.\"}", false})
     std::optional<bool> allow_text_fallback;
@@ -364,7 +429,7 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"find_files", "Find live f
     std::optional<std::vector<std::string>> extensions;
     SHGREP_CONTRACT(Field{"{\"description\":\"Glob on the name or relative path.\"}", false})
     std::optional<std::string> glob;
-    SHGREP_CONTRACT(Field{"{\"description\":\"Include hidden files.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Include hidden files and folders. A dot-named filter such as .mcp.json includes hidden files already.\"}", false})
     std::optional<bool> hidden;
     SHGREP_CONTRACT(Field{"{\"description\":\"Case-insensitive globs (* ?): without '/' the filename, with '/' the relative path: \\\"*.cpp\\\", \\\"src/*\\\".\"}", false})
     std::optional<std::vector<std::string>> include;
@@ -402,7 +467,7 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"find_files", "Find live f
     std::optional<std::vector<std::string>> types;
 };
 
-struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"read_file", "Read non-code files as text with operation=text, or use LSP overviews and symbol bodies. A code file read without offset/limit returns its LSP outline; offset/limit return a window of its raw lines, at most 100 per call. Symbol offset/limit selects lines relative to its definition; format=outline shows kind, name and line range. Plain text of a code file requires allow_text_fallback=true and a failing or missing language server. With offload_output on (default), a text page ends at the last whole line under 8000 bytes and its status names the next offset; offload_output=false returns every requested line inline. Every header ends with its source: lsp (a language server) or text (plain file text). Text headers include encoding, mtime and sha256; multi-file reads with a common parent show that folder once. Binary and ordinary files >256 MiB refused (UTF-16 >64 MiB); saved UTF-8 outputs under .shgrep-output can be paged without that size cap. Links are never followed.", 1, false, 3}) ReadFileArgs {
+struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"read_file", "Read files as text or request LSP overviews and symbol bodies. Offset and limit select raw lines. Symbol offset and limit select lines relative to its definition. Use operation=overview for an outline. With offload_output on, a text page ends at the last whole line under 32000 bytes and its status names the next offset; offload_output=false returns requested lines inline. Headers identify the source. Binary and ordinary files >256 MiB refused (UTF-16 >64 MiB); saved UTF-8 outputs under .shgrep-output can be paged without that size cap. Links are never followed.", 1, false, 3}) ReadFileArgs {
     SHGREP_CONTRACT(Field{"{\"description\":\"Permit a plain text read of a code file, honoring offset/limit, only when its language server fails or is missing. Unavailable for directories or symbol reads with offset/limit. Non-code text reads need no permission. Default false.\"}", false})
     std::optional<bool> allow_text_fallback;
     SHGREP_CONTRACT(Field{"{\"description\":\"Overview child depth; default -1 (all).\"}", false})
@@ -417,7 +482,7 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"read_file", "Read non-cod
     std::optional<std::vector<int64_t>> include_kinds;
     SHGREP_CONTRACT(Field{"{\"description\":\"The task in words. Returns only the lines of the file that best match it (BM25, plus meaning scores in the GPU build), verbatim with line numbers, at most 72 lines from the best 3 windows; skipped stretches are marked. Works for code and text files; not with offset/limit or name_path.\"}", false})
     std::optional<std::string> intent;
-    SHGREP_CONTRACT(Field{"{\"description\":\"Line limit per text file, code-file window or selected symbol. Text reads default to 100 lines; code windows default to and cap at 100 lines; symbol reads default to all remaining lines.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Line limit per text file or selected symbol. Text reads default to 100 lines; symbol reads default to all remaining lines.\"}", false})
     std::optional<int64_t> limit;
     SHGREP_CONTRACT(Field{"{\"description\":\"Text and symbol text presentation: include line prefixes; default false. Structured symbol bodies are unchanged.\"}", false})
     std::optional<bool> line_numbers;
@@ -427,10 +492,12 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"read_file", "Read non-cod
     std::optional<std::string> name_path;
     SHGREP_CONTRACT(Field{"{\"description\":\"First line, from 1. Text files, code-file windows and symbol bodies.\"}", false})
     std::optional<int64_t> offset;
-    SHGREP_CONTRACT(Field{"{\"description\":\"Default auto: LSP for programming/XML; text for other formats. No automatic fallback.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Default auto: text for files and LSP overview for directories. Use overview or symbol for semantic reads.\"}", false})
     std::optional<EnumText<ReadFileArgsOperationChoice>> operation;
-    SHGREP_CONTRACT(Field{"{\"description\":\"Accepted for compatibility; code files return their LSP outline unless offset/limit ask for a window.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Request an LSP outline for a code file when no range is given.\"}", false})
     std::optional<bool> outline_first;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Direct read_file only: 1-16 exact ranges. Use instead of paths. A window without path reads the call's path.\"}", false})
+    std::optional<std::vector<ReadWindowArgs>> windows;
     SHGREP_CONTRACT(Field{"{\"description\":\"Relative to the first root, or absolute inside a root.\"}", false})
     std::optional<std::string> path;
     SHGREP_CONTRACT(Field{"{\"description\":\"Up to 32 paths instead of path.\"}", false})
@@ -488,7 +555,7 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"file_info", "Disk metadat
 };
 
 struct SHGREP_CONTRACT(Record{}) TextEditArgs {
-    SHGREP_CONTRACT(Field{"{\"description\":\"Exact content with CRLF/LF/CR treated equally; all ending variants count toward uniqueness unless replace_all.\"}", true})
+    SHGREP_CONTRACT(Field{"{\"description\":\"Exact content with CRLF/LF/CR treated equally; all ending variants count toward uniqueness unless replace_all. Empty, as a file's only edit, creates that missing file (or fills that empty file) with new_text.\"}", true})
     std::optional<std::string> old_text;
     SHGREP_CONTRACT(Field{"{\"description\":\"Replacement.\"}", true})
     std::optional<std::string> new_text;
@@ -496,9 +563,18 @@ struct SHGREP_CONTRACT(Record{}) TextEditArgs {
     std::optional<bool> replace_all;
 };
 
-struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"edit_file", "Live LSP symbol replace, replace_in_symbol/insert_in_symbol, replace_outside_symbols/insert_outside_symbols, insert_before/insert_after, rename across files (listing same-name mentions it leaves, e.g. other languages), or safe_delete with reference and method/property contract checks. Deletion is blocked when checks find relationships or cannot be completed; dry_run shows blockers and the proposed diff. Text replacements and line edits are for other formats; programming/XML require symbol or outside-symbol edits unless allow_text_fallback=true and LSP fails. Bulk text edits skip files requiring working LSP. Snapshot guards, encoding preservation, dry-run diffs and rollback on commit failure; atomic per file. Links are never followed.", 1, true, 6}) EditFileArgs {
-    SHGREP_CONTRACT(Field{"{\"description\":\"Relative to the first root, or absolute inside a root.\"}", true})
+struct SHGREP_CONTRACT(Record{}) FileEditsArgs {
+    SHGREP_CONTRACT(Field{"{\"description\":\"File path within a configured root.\"}", true})
     std::optional<std::string> path;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Exact replacements in this file.\"}", true})
+    std::optional<std::vector<TextEditArgs>> edits;
+};
+
+struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"edit_file", "Live LSP symbol replace, replace_in_symbol/insert_in_symbol, replace_outside_symbols/insert_outside_symbols, insert_before/insert_after, rename across files (listing same-name mentions it leaves, e.g. other languages), or safe_delete with reference and method/property contract checks. Deletion is blocked when checks find relationships or cannot be completed; dry_run shows blockers and the proposed diff. Text replacements and line edits are for other formats; programming/XML require symbol or outside-symbol edits unless allow_text_fallback=true and LSP fails. Bulk text edits skip files requiring working LSP. Snapshot guards, encoding preservation, dry-run diffs and rollback on commit failure; atomic per file. Links are never followed.", 1, true, 6}) EditFileArgs {
+    SHGREP_CONTRACT(Field{"{\"description\":\"Relative to the first root, or absolute inside a root. Required unless files is supplied.\"}", false})
+    std::optional<std::string> path;
+    SHGREP_CONTRACT(Field{"{\"description\":\"1-8 files with exact replacements. Use instead of path and edits. The whole batch is checked before writing.\"}", false})
+    std::optional<std::vector<FileEditsArgs>> files;
     SHGREP_CONTRACT(Field{"{\"description\":\"replace_content/replace_in_symbol/replace_outside_symbols: default false; reject nonunique matches.\"}", false})
     std::optional<bool> allow_multiple_occurrences;
     SHGREP_CONTRACT(Field{"{\"description\":\"Semantic fallback and unrestricted text writes only: require unavailable/failing LSP. Read-only text access needs no fallback permission.\"}", false})
@@ -624,7 +700,7 @@ struct SHGREP_CONTRACT(Record{}) LspHelpArgs {
     std::optional<EnumText<LspHelpArgsFormatChoice>> format;
     SHGREP_CONTRACT(Field{"{\"description\":\"Whole request deadline; may instead be top-level.\",\"maximum\":300000,\"minimum\":1}", false})
     std::optional<int64_t> timeout_ms;
-    SHGREP_CONTRACT(Field{"{\"description\":\"manual for the tool guide, a method name such as edit.replace_in_symbol for its fields, or a tool name such as search for every field that tool accepts.\"}", false})
+    SHGREP_CONTRACT(Field{"{\"description\":\"manual for the tool guide, discover:<task> to find methods, or a method or tool name for its fields.\"}", false})
     std::optional<std::string> topic;
 };
 
@@ -639,13 +715,26 @@ struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"lsp", "Code navigation an
     std::optional<int64_t> timeout_ms;
 };
 
-struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"repl", "Run persistent C++26 cells (Clang-Repl) that call shgrep's facades s.lsp, s.edit and s.fs. Use it for batches and computation across many tool results. Not for a single read, search or edit: call lsp, read_file or search directly. s.info(\"manual\") and s.info(\"<method>\") give the reference. Example: auto hits = s.lsp.find_symbol({{\"name_path_pattern\", \"Foo\"}}); hits[\"results\"].size() Omit the final semicolon to return a value. A cell that is one call in shgrep syntax with literal arguments, s::<3::fs~>read_file(\"a.cs\") for s.fs.read_file(\"a.cs\"), runs without the compiler. Other cells need the MSVC C++ Build Tools and a Windows SDK. session_id keeps declarations, at most 8 sessions; a compiler error, timeout or cancellation resets that session. Native code has OS access; --read-only disables execution.", 2, true, 12}) ReplArgs {
-    SHGREP_CONTRACT(Field{"{\"description\":\"C++26 cell, at most 256 KiB. Use s.info() for facades. Facade calls may use shgrep syntax: s::<3::fs~>read_file(\\\"file.cs\\\") equals s.fs.read_file(\\\"file.cs\\\"). Omit the final expression's semicolon to return it.\",\"maxLength\":262144}", true})
+struct SHGREP_CONTRACT(Record{}) ReplCallArgs {
+    SHGREP_CONTRACT(Field{"{\"description\":\"Facade method such as fs.read_file, without the s. prefix.\"}", true})
+    std::optional<std::string> method;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Named method arguments.\",\"type\":\"object\"}", false})
+    std::optional<Json> arguments;
+};
+
+struct SHGREP_CONTRACT(Record{}) SHGREP_CONTRACT(Tool{"repl", "Use calls for a named batch, code for a C++26 cell, or both to run the batch first and filter its results in the cell with s.batch(). Cells that compile on Windows require MSVC C++ Build Tools and a Windows SDK. session_id keeps declarations, at most 8 sessions; a compiler error, timeout or cancellation during cell execution resets that session. C++ code has OS access; --read-only disables this tool.", 2, true, 12}) ReplArgs {
+    SHGREP_CONTRACT(Field{"{\"description\":\"1-32 named calls in order; 1-8 when a call writes. Read-only batches include each result or error. Batches containing writes stop on error; earlier writes remain applied. Combine with code to read these results in s.batch().\",\"minItems\":1,\"maxItems\":32}", false})
+    std::optional<std::vector<ReplCallArgs>> calls;
+    SHGREP_CONTRACT(Field{"{\"description\":\"C++26 cell. With calls, s.batch() gives ordered method/result or method/error rows. Only the cell output is returned, plus diagnostics. Without calls, plain REPL can optimize one literal call.\",\"maxLength\":262144}", false})
     std::optional<std::string> code;
     SHGREP_CONTRACT(Field{"{\"description\":\"Opt in to resetting this session's worker after this many idle milliseconds; 0 disables it. The setting persists for this session when omitted. Reset clears saved declarations and is reported on the next call.\",\"maximum\":86400000,\"minimum\":0}", false})
     std::optional<int64_t> idle_reset_ms;
     SHGREP_CONTRACT(Field{"{\"description\":\"Optional final response byte limit. Text output uses lossless continuation; structured JSON must fit. Facade Values inside the cell remain complete; the smallest requested limit applies.\",\"maximum\":1048576,\"minimum\":512}", false})
     std::optional<int64_t> max_output_bytes;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Use a wire byte budget and continuation instead of Code Mode truncation. Compiled read previews include printed text. Writes, failed batches and results that cannot be saved use ordinary output.\",\"maximum\":1048576,\"minimum\":1024}", false})
+    std::optional<int64_t> preview_bytes;
+    SHGREP_CONTRACT(Field{"{\"description\":\"Use Cloudflare result shaping for compiled code, capped at about 6000 estimated tokens. False returns full output. Supply without preview_bytes.\"}", false})
+    std::optional<bool> truncate;
     SHGREP_CONTRACT(Field{"{\"default\":\"default\",\"description\":\"Process-local C++ session key, 1-64 ASCII letters/digits/_/-. Default 'default'; at most 8 sessions.\",\"maxLength\":64,\"minLength\":1,\"pattern\":\"^[A-Za-z0-9_-]+$\"}", false})
     std::optional<std::string> session_id;
     SHGREP_CONTRACT(Field{"{\"default\":180000,\"description\":\"Whole request deadline including response encoding, 1-300000 ms, default 180000. Expiry/cancellation during cell execution terminates and resets this session's worker.\",\"maximum\":300000,\"minimum\":1}", false})

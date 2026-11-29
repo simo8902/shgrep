@@ -1,8 +1,10 @@
 #include "log_window.hpp"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <richedit.h>
 #include <shellapi.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +18,7 @@
 #include <utility>
 
 namespace shgrep {
+#if defined(_WIN32)
 namespace {
 constexpr size_t max_pending_messages = 2048;
 constexpr LONG max_display_chars = 1024 * 1024;
@@ -476,23 +479,37 @@ struct LogWindow::Impl {
         if (rich_edit) FreeLibrary(rich_edit);
     }
 };
+#else
+// Linux keeps the API and starts no viewer: logging stays on stderr and off the MCP transport.
+struct LogWindow::Impl {};
+#endif
 
 LogWindow::LogWindow(bool enabled, std::move_only_function<void()> exit_handler) noexcept {
+#if defined(_WIN32)
     if (enabled) {
         try { impl_ = std::make_unique<Impl>(std::move(exit_handler)); }
         catch (...) { std::fprintf(stderr, "shgrep: cannot start log window; MCP server continues\n"); }
     }
+#else
+    (void)enabled;
+    (void)exit_handler;
+#endif
 }
 
 LogWindow::~LogWindow() = default;
 
 void LogWindow::write(LogLevel level, std::string_view message, std::string_view tool,
                       std::string_view request_id, int64_t elapsed_ms) noexcept {
+#if defined(_WIN32)
     if (impl_) impl_->write(level, message, tool, request_id, elapsed_ms);
+#else
+    (void)level; (void)message; (void)tool; (void)request_id; (void)elapsed_ms;
+#endif
 }
 
 void LogWindow::write_payload(LogLevel level, std::string_view label, const Json& value,
                               std::string_view tool, std::string_view request_id) noexcept {
+#if defined(_WIN32)
     if (!impl_ || !impl_->accepting.load() || impl_->stopping.load()) return;
     try {
         const std::string payload = value.dump();
@@ -500,5 +517,9 @@ void LogWindow::write_payload(LogLevel level, std::string_view label, const Json
     } catch (...) {
         write(LogLevel::error, "Could not serialize full log payload", tool, request_id);
     }
+#else
+    // No viewer exists on Linux, so no payload is ever serialized.
+    (void)level; (void)label; (void)value; (void)tool; (void)request_id;
+#endif
 }
 }

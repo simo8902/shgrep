@@ -1,1 +1,3 @@
 bench/
+dist/
+__cmake_systeminformation/

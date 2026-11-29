@@ -1,4 +1,6 @@
 #include "lsp.hpp"
+#include "latency_trace.hpp"
+#include "cpp_outline.hpp"
 #include "external_diagnostics.hpp"
 #include "thread_safety.hpp"
 #include "edit.hpp"
@@ -9,9 +11,22 @@
 #include "lsp_watch.hpp"
 #include "process.hpp"
 #include "workspace_profile.hpp"
+#if defined(_WIN32)
 #include <windows.h>
 #include <winternl.h>
 #include <psapi.h>
+#else
+#include "native_unicode.hpp"
+#include "filesystem_posix.hpp"
+#include "process_posix.hpp"
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <string_view>
@@ -23,6 +38,7 @@
 #include <climits>
 #include <compare>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <cwctype>
 #include <limits>
@@ -61,6 +77,12 @@ class PositionMismatch : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+
+// A failed startup or broken connection blocks the entire session.
+class ServerUnavailable : public LspFailure {
+public:
+    using LspFailure::LspFailure;
+};
 // A malformed answer from the language server, or no server for the request, as opposed to a caller mistake;
 //   callers turn it into the failure banner.
 [[noreturn]] void server_fail(const std::string& s) { throw LspFailure(s); }
@@ -88,6 +110,19 @@ int64_t number(const J& j, const char* key, int64_t fallback) {
     throw std::runtime_error(std::string("field \"") + key + "\" must be an integer");
 }
 std::wstring wide(const std::string& s) {
+#if defined(__linux__)
+    if (s.size() > INT_MAX) fail("UTF-8 text is too large");
+    std::wstring out;
+    for (uint32_t value : unicode::decode(s)) {
+        if (value > 0xffff) {
+            value -= 0x10000;
+            out += static_cast<wchar_t>(0xd800 | (value >> 10));
+            out += static_cast<wchar_t>(0xdc00 | (value & 0x3ff));
+        } else out += static_cast<wchar_t>(value);
+    }
+    return out;
+#else
+
     if (s.empty()) return {};
     if (s.size() > INT_MAX) fail("UTF-8 text is too large");
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -95,8 +130,24 @@ std::wstring wide(const std::string& s) {
     std::wstring out(static_cast<size_t>(n), 0);
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n);
     return out;
+
+#endif
 }
 std::string utf8(const std::wstring& s) {
+#if defined(__linux__)
+    if (s.size() > INT_MAX) fail("UTF-16 text is too large");
+    std::u32string values;
+    for (size_t at = 0; at < s.size(); ++at) {
+        uint32_t value = static_cast<uint32_t>(s[at]);
+        if (value >= 0xd800 && value <= 0xdbff) {
+            if (++at == s.size() || s[at] < 0xdc00 || s[at] > 0xdfff) fail("invalid UTF-16");
+            value = 0x10000 + ((value - 0xd800) << 10) + (static_cast<uint32_t>(s[at]) - 0xdc00);
+        } else if (value >= 0xdc00 && value <= 0xdfff) fail("invalid UTF-16");
+        values += static_cast<char32_t>(value);
+    }
+    return unicode::encode(values);
+#else
+
     if (s.empty()) return {};
     if (s.size() > INT_MAX) fail("UTF-16 text is too large");
     const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
@@ -104,19 +155,114 @@ std::string utf8(const std::wstring& s) {
     std::string out(static_cast<size_t>(n), 0);
     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
     return out;
+
+#endif
 }
+// LSP text uses UTF-16 units; native paths use the host encoding.
+std::wstring path_text(const fs::path& path) {
+#if defined(__linux__)
+    return wide(path.native());
+#else
+    return path.native();
+#endif
+}
+fs::path native_path(const std::wstring& path) {
+#if defined(__linux__)
+    return fs::path(utf8(path));
+#else
+    return fs::path(path);
+#endif
+}
+fs::path native_path(const std::string& path) { return fs::u8path(path); }
+bool path_prefix(std::wstring_view value, std::wstring_view prefix) {
+    if (value.size() < prefix.size()) return false;
+#if defined(__linux__)
+    return value.substr(0, prefix.size()) == prefix;
+#else
+    return CompareStringOrdinal(value.data(), static_cast<int>(prefix.size()),
+        prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+#endif
+}
+std::string path_key(const fs::path& path) {
+    std::string value = utf8(path_text(path));
+#if defined(_WIN32)
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+#endif
+    return value;
+}
+#if defined(__linux__)
+std::string environment_value(const char* name) {
+    const char* value = std::getenv(name);
+    return value ? value : "";
+}
+std::string native_stamp(const fs::path& path) {
+    struct stat data{};
+    if (lstat(path.c_str(), &data) != 0 || !S_ISREG(data.st_mode)) return {};
+    return std::to_string(data.st_dev) + ":" + std::to_string(data.st_ino) + ":" +
+        std::to_string(data.st_size) + ":" + std::to_string(data.st_mtim.tv_sec) + ":" +
+        std::to_string(data.st_mtim.tv_nsec) + ":" + std::to_string(data.st_ctim.tv_sec) + ":" +
+        std::to_string(data.st_ctim.tv_nsec);
+}
+bool metadata_exists(const fs::path& path) {
+    struct stat data{};
+    if (lstat(path.c_str(), &data) == 0) return true;
+    if (errno == ENOENT || errno == ENOTDIR) return false;
+    fail("cannot inspect " + path.native() + ": " + std::strerror(errno));
+}
+fs::path executable_on_path(const std::string& name) {
+    const auto search = environment_value("PATH");
+    for (size_t at = 0;;) {
+        const auto end = search.find(':', at);
+        const auto part = search.substr(at, end == std::string::npos ? end : end - at);
+        const auto candidate = fs::absolute((part.empty() ? fs::path(".") : fs::path(part)) / name);
+        struct stat data{};
+        if (stat(candidate.c_str(), &data) == 0 && S_ISREG(data.st_mode) && access(candidate.c_str(), X_OK) == 0)
+            return candidate;
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return {};
+}
+#endif
+constexpr wchar_t path_separator =
+#if defined(__linux__)
+    L'/';
+#else
+    L'\\';
+#endif
 std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
+std::string path_case(std::string value) {
+#if defined(_WIN32)
+    return lower(std::move(value));
+#else
+    return value;
+#endif
+}
+std::wstring generic_path_text(const fs::path& path) {
+#if defined(__linux__)
+    return wide(path.generic_string());
+#else
+    return path.generic_wstring();
+#endif
+}
 std::string uri(const fs::path& path) {
-    std::wstring native = path.wstring();
+#if defined(__linux__)
+    std::string s = fs::absolute(path).lexically_normal().native(), out = "file://";
+    (void)wide(s);
+#else
+    std::wstring native = path_text(path);
     if (native.starts_with(L"\\\\?\\UNC\\")) native = L"\\\\" + native.substr(8);
     else if (native.starts_with(L"\\\\?\\")) native.erase(0, 4);
     std::replace(native.begin(), native.end(), L'\\', L'/');
     std::string s = utf8(native), out;
+    if (s.starts_with("//")) out = "file:"; else out = "file:///";
+#endif
     constexpr char hex[] = "0123456789ABCDEF";
-    if (s.starts_with("//")) { out = "file:"; } else { out = "file:///"; }
     for (unsigned char c : s) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
             c == '/' || c == ':' || c == '-' || c == '_' || c == '.' || c == '~') out.push_back(static_cast<char>(c));
@@ -127,6 +273,10 @@ std::string uri(const fs::path& path) {
 fs::path from_uri(const std::string& value) {
     if (!value.starts_with("file://")) server_fail("language server returned a non-file URI");
     std::string body = value.substr(7), decoded;
+#if defined(__linux__)
+    if (body.starts_with("localhost/")) body.erase(0, 9);
+    if (body.empty() || body.front() != '/') server_fail("nonlocal file URI is unsupported on Linux");
+#endif
     auto digit = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -141,9 +291,15 @@ fs::path from_uri(const std::string& value) {
             decoded.push_back(c); i += 2;
         } else decoded.push_back(body[i]);
     }
+    if (decoded.find('\0') != std::string::npos) fail("NUL in file URI");
+#if defined(__linux__)
+    (void)wide(decoded);
+    return fs::path(decoded);
+#else
     if (decoded.starts_with("/") && decoded.size() >= 3 && decoded[2] == ':') decoded.erase(0, 1);
     else if (!decoded.starts_with("/")) decoded = "//" + decoded;
-    return fs::path(wide(decoded));
+    return native_path(decoded);
+#endif
 }
 std::wstring quoted(const std::wstring& s) {
     std::wstring out = L"\"";
@@ -165,20 +321,30 @@ struct Control {
     }
 };
 struct Handle {
+#if defined(__linux__)
+    int h = -1;
+    explicit Handle(int value = -1) : h(value) {}
+    void reset(int value = -1) { if (h >= 0) ::close(h); h = value; }
+#else
     HANDLE h = nullptr;
     Handle() = default;
     explicit Handle(HANDLE value) : h(value) {}
-    ~Handle() { reset(); }
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
     void reset(HANDLE value = nullptr) {
         if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
         h = value;
     }
+#endif
+    ~Handle() { reset(); }
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
 };
 struct PathLess {
     bool operator()(const std::wstring& a, const std::wstring& b) const {
+#if defined(__linux__)
+        return a < b;
+#else
         return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+#endif
     }
 };
 struct Config {
@@ -196,6 +362,10 @@ struct Config {
     //   touches or that changed since the server read them, and cross-file requests wait for indexing to finish.
     //   Otherwise every matching file is opened, which servers without their own index need.
     bool indexes_workspace = false;
+    // CONTRACT: the server answers from the translation unit a request names and never walks the workspace, so nothing
+    //   waits for an index and no file outside the request is parsed. Project-scope results then say they are
+    //   translation-unit local instead of blocking.
+    bool on_demand = false;
     J details;  // extra status, e.g. where clangd's compile flags came from
     bool managed_projects = false;
     fs::path dotnet, working_directory;
@@ -213,6 +383,42 @@ struct Config {
 J evaluate_dotnet_project(const Config& config, const fs::path& project,
                          const std::string& framework, const Control& control) {
     control.check();
+#if defined(__linux__)
+    std::vector<std::string> command{config.dotnet.native(), "msbuild", project.native(), "-nologo",
+        "-verbosity:quiet", "-nodeReuse:false", "-property:DesignTimeBuild=true", "-property:Configuration=Debug",
+        "-property:NuGetInteractive=false", "-getItem:Compile,ProjectReference",
+        "-getProperty:TargetFrameworks,MSBuildAllProjects,NETCoreSdkVersion,MSBuildToolsPath"};
+    if (!framework.empty()) command.push_back("-property:TargetFramework=" + framework);
+    std::vector<std::pair<std::string, std::string>> environment;
+    for (const auto& [name, value] : config.environment) environment.emplace_back(utf8(name), utf8(value));
+    environment.emplace_back("MSBuildEnableWorkloadResolver", "false");
+    environment.emplace_back("DOTNET_CLI_UI_LANGUAGE", "en-US");
+    environment.emplace_back("DOTNET_CLI_UTF8_ENCODING", "1");
+    PosixProcess process(command, project.parent_path(), environment, true);
+    process.input.reset();
+    const int fd = process.output.value, flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) fail("cannot configure MSBuild output");
+    std::string captured;
+    char buffer[65536];
+    bool finished = false, ended = false;
+    while (!finished || !ended) {
+        control.check();
+        if (!finished) finished = process.poll();
+        if (ended) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        pollfd item{fd, POLLIN, 0};
+        const int ready = ::poll(&item, 1, 10);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (item.revents & (POLLERR | POLLNVAL))) fail("cannot read MSBuild evaluation output");
+        if (!ready) continue;
+        const ssize_t got = ::read(fd, buffer, sizeof(buffer));
+        if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (got < 0) fail("cannot read MSBuild evaluation output");
+        if (!got) { ended = true; continue; }
+        if (static_cast<size_t>(got) > (256ull << 20) - captured.size()) fail("MSBuild evaluation exceeds 256 MiB");
+        captured.append(buffer, static_cast<size_t>(got));
+    }
+    if (process.exit_code() != 0) fail("project evaluation failed for " + project.native() + ": " + captured.substr(0, 4096));
+#else
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE read_handle = nullptr, write_handle = nullptr;
     if (!CreatePipe(&read_handle, &write_handle, &security, 0)) fail("cannot create MSBuild evaluation pipe");
@@ -265,7 +471,7 @@ J evaluate_dotnet_project(const Config& config, const fs::path& project,
     std::wstring environment;
     for (const auto& [name, value] : variables) { environment += name + L"=" + value; environment.push_back(L'\0'); }
     environment.push_back(L'\0');
-    std::wstring command = quoted(config.dotnet.wstring()) + L" msbuild " + quoted(project.wstring()) +
+    std::wstring command = quoted(path_text(config.dotnet)) + L" msbuild " + quoted(path_text(project)) +
         L" -nologo -verbosity:quiet -nodeReuse:false -property:DesignTimeBuild=true -property:Configuration=Debug"
         L" -property:NuGetInteractive=false -getItem:Compile,ProjectReference"
         L" -getProperty:TargetFrameworks,MSBuildAllProjects,NETCoreSdkVersion,MSBuildToolsPath";
@@ -304,9 +510,10 @@ J evaluate_dotnet_project(const Config& config, const fs::path& project,
     while (WaitForSingleObject(process.h, 10) == WAIT_TIMEOUT) control.check();
     DWORD exit = 1;
     if (!GetExitCodeProcess(process.h, &exit)) fail("cannot read MSBuild evaluation exit status");
-    if (exit) fail("project evaluation failed for " + utf8(project.wstring()) +
+    if (exit) fail("project evaluation failed for " + utf8(path_text(project)) +
         "; evaluation requires MSBuild 17.8 or newer and an installed compatible SDK; no build or restore was requested: " +
         captured.substr(0, 4096));
+#endif
     // Warnings may precede the JSON on stdout. Each candidate must parse as a complete evaluation response.
     for (size_t at = captured.find('{'); at != std::string::npos; at = captured.find('{', at + 1)) {
         control.check();
@@ -315,7 +522,51 @@ J evaluate_dotnet_project(const Config& config, const fs::path& project,
             if (parsed.get("Properties") && parsed.get("Items")) return parsed;
         } catch (const std::exception&) {}
     }
-    fail("MSBuild did not return evaluated project items for " + utf8(project.wstring()));
+    fail("MSBuild did not return evaluated project items for " + utf8(path_text(project)));
+}
+
+// The .NET toolchain an evaluation ran under: the dotnet executable's path and stamp and the SDK folder names beside it.
+// SDK imports decide default Compile items but are not workspace inputs, so a saved evaluation (dotnet_projects.cpp)
+// is reused only under the same toolchain; installing or removing an SDK changes this. Empty, which turns saved
+// evaluations off, when the SDKs cannot be listed.
+std::string dotnet_toolchain(const fs::path& dotnet) {
+#if defined(__linux__)
+    if (dotnet.empty() || !dotnet.has_parent_path()) return {};
+    std::error_code resolved_error;
+    const auto resolved = fs::canonical(dotnet, resolved_error);
+    if (resolved_error) return {};
+    const auto stamp = native_stamp(resolved);
+    if (stamp.empty()) return {};
+    std::error_code error;
+    std::vector<std::string> sdks;
+    for (fs::directory_iterator it(dotnet.parent_path() / "sdk", error), end; !error && it != end; it.increment(error))
+        if (it->is_directory(error)) sdks.push_back(it->path().filename().native());
+    std::sort(sdks.begin(), sdks.end());
+    if (sdks.empty()) return {};
+    std::string identity = dotnet.native() + "\n" + stamp;
+    for (const auto& sdk : sdks) identity += "\n" + sdk;
+    return source_text_digest(identity);
+#else
+
+    if (dotnet.empty() || !dotnet.has_parent_path()) return {};
+    WIN32_FILE_ATTRIBUTE_DATA executable{};
+    if (!GetFileAttributesExW(dotnet.c_str(), GetFileExInfoStandard, &executable)) return {};
+    std::vector<std::wstring> sdks;
+    WIN32_FIND_DATAW data{};
+    const HANDLE find = FindFirstFileW((dotnet.parent_path() / L"sdk" / L"*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return {};
+    do {
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && data.cFileName[0] != L'.') sdks.emplace_back(data.cFileName);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    if (sdks.empty()) return {};
+    std::sort(sdks.begin(), sdks.end());
+    std::string text = utf8(path_text(dotnet)) + "\n" + std::to_string(executable.nFileSizeLow) + ":" +
+        std::to_string(executable.ftLastWriteTime.dwHighDateTime) + ":" + std::to_string(executable.ftLastWriteTime.dwLowDateTime) + "\n";
+    for (const auto& sdk : sdks) text += utf8(sdk) + "\n";
+    return source_text_digest(text);
+
+#endif
 }
 
 std::string document_language_id(const Config& config, const fs::path& path) {
@@ -367,16 +618,19 @@ bool ignored_pattern_matches(std::string_view pattern, std::string_view path) {
 }
 bool path_excluded(const Config& config, const fs::path& path) {
     if (config.ignored_paths.empty()) return false;
-    std::wstring root = config.root.lexically_normal().wstring();
-    std::wstring full = path.lexically_normal().wstring();
+    std::wstring root = path_text(config.root.lexically_normal());
+    std::wstring full = path_text(path.lexically_normal());
+#if defined(_WIN32)
     std::replace(root.begin(), root.end(), L'/', L'\\');
     std::replace(full.begin(), full.end(), L'/', L'\\');
-    if (!root.ends_with(L"\\")) root += L"\\";
-    if (full.size() < root.size() ||
-        CompareStringOrdinal(full.data(), static_cast<int>(root.size()), root.data(), static_cast<int>(root.size()), TRUE) != CSTR_EQUAL)
+#endif
+    if (root.empty() || root.back() != path_separator) root += path_separator;
+    if (!path_prefix(full, root))
         return false;
-    std::string relative = lower(utf8(full.substr(root.size())));
+    std::string relative = path_case(utf8(full.substr(root.size())));
+#if defined(_WIN32)
     std::replace(relative.begin(), relative.end(), '\\', '/');
+#endif
     bool ignored = false;
     for (const auto& entry : config.ignored_paths) {
         const bool negated = !entry.empty() && entry.front() == '!';
@@ -398,6 +652,18 @@ struct BundledServer {
 };
 const std::vector<BundledServer>& bundled_servers() {
     static const std::vector<BundledServer> servers{
+#if defined(__linux__)
+        {"lua", "LuaLS", L"lua/bin/lua-language-server", {".lua"}},
+        {"xml", "LemMinX", L"xml/lemminx", {".xml", ".xsd", ".xsl", ".xslt", ".svg"}},
+        {"cpp", "clangd", L"clangd/bin/clangd", {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}},
+        {"rust", "rust-analyzer", L"rust/rust-analyzer", {".rs"}},
+        {"python", "ty", L"python/ty", {".py", ".pyi"}},
+        {"javascript", "typescript-language-server", L"typescript/node",
+            {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"},
+            {{".jsx", "javascriptreact"}, {".ts", "typescript"}, {".tsx", "typescriptreact"}, {".mts", "typescript"}, {".cts", "typescript"}}},
+        {"csharp", "Roslyn", L"csharp/roslyn/Microsoft.CodeAnalysis.LanguageServer.dll", {".cs"}},
+        {"cmake", "neocmakelsp", L"cmake/neocmakelsp", {".cmake"}},
+#else
         {"lua", "LuaLS", L"lua\\bin\\lua-language-server.exe", {".lua"}},
         {"xml", "LemMinX", L"xml\\lemminx.exe", {".xml", ".xsd", ".xsl", ".xslt", ".svg"}},
         {"cpp", "clangd", L"clangd\\bin\\clangd.exe", {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}},
@@ -413,6 +679,7 @@ const std::vector<BundledServer>& bundled_servers() {
         {"csharp", "Roslyn", L"csharp\\roslyn\\Microsoft.CodeAnalysis.LanguageServer.exe", {".cs"}},
         // language_extension() maps CMakeLists.txt to ".cmake".
         {"cmake", "neocmakelsp", L"cmake\\neocmakelsp.exe", {".cmake"}},
+#endif
     };
     return servers;
 }
@@ -434,6 +701,41 @@ DotNet find_dotnet() {
     const auto now = std::chrono::steady_clock::now();
     if (checked != std::chrono::steady_clock::time_point{} && now - checked < std::chrono::seconds(30)) return cached;
     std::vector<fs::path> candidates;
+#if defined(__linux__)
+    if (const auto root = environment_value("DOTNET_ROOT"); !root.empty()) candidates.emplace_back(root);
+    const auto host = executable_on_path("dotnet");
+    std::error_code error;
+    if (!host.empty()) {
+        const auto resolved = fs::canonical(host, error);
+        if (!error) candidates.push_back(resolved.parent_path());
+    }
+    candidates.emplace_back("/usr/share/dotnet");
+    candidates.emplace_back("/usr/lib/dotnet");
+    if (const auto home = environment_value("HOME"); !home.empty()) candidates.push_back(fs::path(home) / ".dotnet");
+    DotNet result;
+    const auto major_version = [&](const fs::path& folder) {
+        int major = 0;
+        error.clear();
+        for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+            if (!it->is_directory(error)) continue;
+            const auto name = it->path().filename().native();
+            char* end_number = nullptr;
+            const long value = std::strtol(name.c_str(), &end_number, 10);
+            if (end_number != name.c_str() && (*end_number == '.' || !*end_number) && value > 0 && value < INT_MAX)
+                major = std::max(major, static_cast<int>(value));
+        }
+        return major;
+    };
+    for (const auto& candidate : candidates) {
+        error.clear();
+        const auto root = fs::canonical(candidate, error);
+        if (error || access((root / "dotnet").c_str(), X_OK) != 0) continue;
+        if (major_version(root / "shared" / "Microsoft.NETCore.App") >= 10 && major_version(root / "sdk") >= 10) {
+            result.root = root; break;
+        }
+    }
+    if (result.root.empty()) result.problem = "needs the .NET 10 or newer SDK in DOTNET_ROOT, PATH or a standard Linux dotnet folder";
+#else
     std::wstring buffer(32768, L'\0');
     if (const DWORD n = GetEnvironmentVariableW(L"DOTNET_ROOT", buffer.data(), static_cast<DWORD>(buffer.size())); n && n < buffer.size())
         candidates.emplace_back(std::wstring(buffer.data(), n));
@@ -453,38 +755,52 @@ DotNet find_dotnet() {
         for (const auto& entry : fs::directory_iterator(root / L"sdk", error)) if (entry.is_directory(error)) { sdk = true; break; }
         if (runtime >= 10 && sdk) { result.root = root; break; }
         if (seen.empty())
-            seen = " (" + utf8(root.wstring()) + " has " + (runtime ? ".NET " + std::to_string(runtime) : std::string("no runtime")) +
+            seen = " (" + utf8(path_text(root)) + " has " + (runtime ? ".NET " + std::to_string(runtime) : std::string("no runtime")) +
                    (sdk ? "" : " and no SDK") + ")";
     }
     if (result.root.empty())
         result.problem = "needs the .NET 10 or newer SDK, and no dotnet with one was found in DOTNET_ROOT, PATH or "
                          "%ProgramFiles%\\dotnet" + seen + "; install it from https://dot.net";
+#endif
     cached = result;
     checked = now;
     return result;
 }
 // Why the bundled server for language cannot run although it is installed; empty when nothing is missing.
 std::string bundled_prerequisite(std::string_view language) {
+#if defined(__linux__)
+    return language == "csharp" ? "C# support is deferred and unavailable in Linux thin" : std::string();
+#else
     return language == "csharp" ? find_dotnet().problem : std::string();
+#endif
 }
 // executable_directory() is shared through files.hpp.
 const fs::path& bundled_directory() {
     static const fs::path directory = [] {
+#if defined(__linux__)
+        const auto configured = environment_value("SHGREP_LSP_ROOT");
+#else
         std::wstring configured(32768, L'\0');
         const DWORD n = GetEnvironmentVariableW(L"SHGREP_LSP_ROOT", configured.data(),
                                                 static_cast<DWORD>(configured.size()));
+#endif
         const fs::path executable = executable_directory();
         const fs::path own = executable.empty() ? fs::path{} : executable / L"lsp";
+#if defined(__linux__)
+        if (!configured.empty()) {
+            fs::path root(configured);
+#else
         if (n > 0 && n < configured.size()) {
             fs::path root(std::wstring(configured.data(), n));
+#endif
             if (!root.is_absolute()) root = executable / root;
             const fs::path chosen = root.lexically_normal() / L"lsp";
             // A stale SHGREP_LSP_ROOT (a removed build folder) switched every bundled server off without a word:
             // no clangd, no symbol search, an empty meaning index. Use the servers beside shgrep.exe instead.
             std::error_code error;
             if (!fs::is_directory(chosen, error) && !own.empty() && fs::is_directory(own, error)) {
-                index_log(true, "SHGREP_LSP_ROOT " + utf8(root.wstring()) + " has no lsp folder; using the language "
-                                "servers in " + utf8(own.wstring()) + ". Fix the setting in the MCP configuration.");
+                index_log(true, "SHGREP_LSP_ROOT " + utf8(path_text(root)) + " has no lsp folder; using the language "
+                                "servers in " + utf8(path_text(own)) + ". Fix the setting in the MCP configuration.");
                 return own;
             }
             return chosen;
@@ -495,33 +811,61 @@ const fs::path& bundled_directory() {
 }
 // CONTRACT: fetch_lsp.py receives the parent directory and writes its servers into that directory's lsp folder.
 std::string fetch_command() {
+#if defined(__linux__)
+    fs::path script = executable_directory() / "tools" / "fetch_lsp_linux.py";
+#ifdef SHGREP_SOURCE_DIR
+    std::error_code error;
+    if (!fs::is_regular_file(script, error))
+        script = fs::path(SHGREP_SOURCE_DIR) / "tools" / "fetch_lsp_linux.py";
+#endif
+    // POSIX single quotes keep spaces, dollars and backticks literal.
+    const auto quote = [](const std::string& text) {
+        std::string result = "'";
+        for (char ch : text) result += ch == '\'' ? "'\\''" : std::string(1, ch);
+        return result + "'";
+    };
+    return "python3 " + quote(script.native()) + " " + quote(bundled_directory().parent_path().native());
+#else
+
     const fs::path& base = bundled_directory();
     const fs::path module_directory = executable_directory();
     const std::string folder = base.empty() ? std::string("<folder for shared LSP servers>")
-                                             : utf8(base.parent_path().wstring());
+                                             : utf8(path_text(base.parent_path()));
     std::string script = "<shgrep sources>\\tools\\fetch_lsp.py";
     const fs::path packaged_script = module_directory / L"tools" / L"fetch_lsp.py";
     std::error_code error;
-    if (fs::is_regular_file(packaged_script, error)) script = utf8(packaged_script.wstring());
+    if (fs::is_regular_file(packaged_script, error)) script = utf8(path_text(packaged_script));
 #ifdef SHGREP_SOURCE_DIR
     if (script.starts_with("<")) {
         fs::path source = fs::path(SHGREP_SOURCE_DIR) / L"tools" / L"fetch_lsp.py";
-        if (fs::is_regular_file(source, error)) script = utf8(source.make_preferred().wstring());
+        if (fs::is_regular_file(source, error)) script = utf8(path_text(source.make_preferred()));
     }
 #endif
     return "python \"" + script + "\" \"" + folder + "\"";
+
+#endif
 }
 // cpp_setup: false for lookups that cannot use clangd (another language, status, post-write retention checks). They
 //   reuse the last prepared C++ setup and never scan, write C++ state or start a CMake configure.
 void add_bundled(std::vector<Config>& result, const fs::path& root, const std::set<std::string>& owned,
                  const SearchContext& context, bool cmake_configure, const std::shared_ptr<std::atomic_bool>& cancelled,
-                 bool cpp_setup) {
+                 bool cpp_setup, bool cpp_index) {
     const fs::path& base = bundled_directory();
     if (base.empty()) return;
+    // SHGREP_LSP_INDEX=workspace turns the project index on for one run without editing .shgrep/lsp.json.
+#if defined(__linux__)
+    if (lower(environment_value("SHGREP_LSP_INDEX")) == "workspace") cpp_index = true;
+#else
+    wchar_t index_mode[16];
+    if (const DWORD n = GetEnvironmentVariableW(L"SHGREP_LSP_INDEX", index_mode, 16); n && n < 16) {
+        if (lower(utf8(std::wstring(index_mode, n))) == "workspace") cpp_index = true;
+    }
+#endif
     const fs::path state = root / L".shgrep" / L"lsp-state";
     auto add = [&](const BundledServer& server,
                    std::vector<std::string> arguments, J settings = J::Object{}, J initialization = J::Object{},
-                   std::vector<fs::path> directories = {}, const std::string& variant = {}, J details = nullptr) {
+                   std::vector<fs::path> directories = {}, const std::string& variant = {}, J details = nullptr,
+                   bool indexes_workspace = true) {
         const fs::path executable = base / server.executable;
         std::error_code error;
         if (!fs::is_regular_file(executable, error)) return;
@@ -532,7 +876,14 @@ void add_bundled(std::vector<Config>& result, const fs::path& root, const std::s
         config.root = root;
         config.language = server.language;
         config.server = server.name;
-        config.command.push_back(utf8(executable.wstring()));
+#if defined(__linux__)
+        if (std::string_view(server.language) == "csharp") {
+            const auto runtime = find_dotnet();
+            if (!runtime.problem.empty()) return;
+            config.command.push_back((runtime.root / "dotnet").native());
+        }
+#endif
+        config.command.push_back(utf8(path_text(executable)));
         config.command.insert(config.command.end(), arguments.begin(), arguments.end());
         config.extensions = std::move(extensions);
         for (const auto& ext : config.extensions)
@@ -543,10 +894,10 @@ void add_bundled(std::vector<Config>& result, const fs::path& root, const std::s
         config.state_directories = std::move(directories);
         config.state_root = root;
         config.bundled = true;
-        config.indexes_workspace = true;
+        config.indexes_workspace = indexes_workspace;
         config.details = std::move(details);
         // A new variant (clangd's compile database changed) is a new key, so the old server is retired.
-        config.key = lower(utf8(root.wstring())) + ":bundled:" + server.language + ":" + variant;
+        config.key = path_key(root) + ":bundled:" + server.language + ":" + variant;
         for (const auto& ext : config.extensions) {
             config.key += ":" + ext;
             if (const auto language = config.extension_languages.find(ext); language != config.extension_languages.end())
@@ -558,7 +909,7 @@ void add_bundled(std::vector<Config>& result, const fs::path& root, const std::s
     //   game scripts, and a workspace .luarc.json still overrides it.
     const fs::path lua = state / L"lua";
     add(bundled_server("lua"),
-        {"--logpath=" + utf8((lua / L"logs").wstring()), "--metapath=" + utf8((lua / L"meta").wstring())},
+        {"--logpath=" + utf8(path_text((lua / L"logs"))), "--metapath=" + utf8(path_text((lua / L"meta")))},
         J::Object{{"Lua", J::Object{{"runtime", J::Object{{"version", "Lua 5.1"}}},
                                     {"telemetry", J::Object{{"enable", false}}},
                                     {"workspace", J::Object{{"checkThirdParty", false}}}}}},
@@ -566,8 +917,8 @@ void add_bundled(std::vector<Config>& result, const fs::path& root, const std::s
     // SAFETY: LemMinX must not fetch schemas or DTDs from the network or resolve external entities.
     const fs::path xml = state / L"xml";
     const J xml_settings = J::Object{{"xml", J::Object{
-        {"server", J::Object{{"workDir", utf8(xml.wstring())}}},
-        {"logs", J::Object{{"file", utf8((xml / L"lemminx.log").wstring())}}},
+        {"server", J::Object{{"workDir", utf8(path_text(xml))}}},
+        {"logs", J::Object{{"file", utf8(path_text((xml / L"lemminx.log")))}}},
         {"telemetry", J::Object{{"enabled", false}}},
         {"downloadExternalResources", J::Object{{"enabled", false}}},
         {"validation", J::Object{{"resolveExternalEntities", false}}}}}};
@@ -577,27 +928,38 @@ void add_bundled(std::vector<Config>& result, const fs::path& root, const std::s
     // for diagnosing index problems.
     const fs::path clangd = base / bundled_server("cpp").executable;
     std::string clangd_log = "error";
+#if defined(__linux__)
+    if (const auto requested = lower(environment_value("SHGREP_CLANGD_LOG")); requested == "info" || requested == "verbose")
+        clangd_log = requested;
+#else
     wchar_t level[16];
     if (const DWORD n = GetEnvironmentVariableW(L"SHGREP_CLANGD_LOG", level, 16); n && n < 16) {
         const std::string requested = lower(utf8(std::wstring(level, n)));
         if (requested == "info" || requested == "verbose") clangd_log = requested;
     }
+#endif
     std::error_code clangd_error;
     if (fs::is_regular_file(clangd, clangd_error)) {
         std::optional<CompileSetup> prepared;
         if (cpp_setup) prepared = cpp_compile_setup(root, context, cmake_configure, cancelled);
-        else prepared = cpp_compile_setup_cached(root);
+        else prepared = cpp_compile_setup_cached(root, cancelled);
         // Not prepared yet: listed for status with a placeholder variant; the first C++ request prepares it.
         const CompileSetup setup = prepared ? std::move(*prepared) : CompileSetup{"unprepared", J::Object{},
             J::Object{{"source", "not prepared; the first C/C++ request prepares the compile database"}}};
-        add(bundled_server("cpp"),
-            // --background-index keeps its shards beside the compile database; limits of 0 return every result.
-            // PERF: -j uses every hardware thread (clangd's default is the physical cores) for ASTs and indexing.
-            {"--log=" + clangd_log, "--header-insertion=never", "--background-index", "--limit-results=0", "--limit-references=0",
-             "--rename-file-limit=0", "--pch-storage=disk",
-             "-j=" + std::to_string(std::max(std::thread::hardware_concurrency(), 1u))},
-            J::Object{}, setup.initialization, {}, setup.fingerprint,
-            J::Object{{"compile_database", setup.status}});
+        // PERF: -j uses every hardware thread (clangd's default is the physical cores) for ASTs.
+        std::vector<std::string> clangd_arguments{"--log=" + clangd_log, "--header-insertion=never", "--limit-results=0",
+                                                  "--limit-references=0", "--rename-file-limit=0", "--pch-storage=disk",
+                                                  "-j=" + std::to_string(std::max(std::thread::hardware_concurrency(), 1u))};
+        // CONTRACT (index): "none" is the default. clangd then answers from the translation unit a request names, so
+        //   nothing waits for an index and no code outside the request is parsed; project-scope replies say they are
+        //   translation-unit local. "workspace" adds --background-index so references and call hierarchy reach files no
+        //   request opened; its shards live beside the compile database, which compile_db.cpp keeps at one stable path.
+        // A new variant (clangd's compile database or index mode changed) is a new key, so the old server is retired.
+        if (cpp_index) clangd_arguments.push_back("--background-index");
+        add(bundled_server("cpp"), std::move(clangd_arguments), J::Object{}, setup.initialization, {},
+            setup.fingerprint + (cpp_index ? ":index" : ":translation-unit"),
+            J::Object{{"compile_database", setup.status}}, cpp_index);
+        if (!result.empty() && result.back().language == "cpp") result.back().on_demand = !cpp_index;
     }
     // rust-analyzer loads Cargo projects through the user's cargo; without it only syntax-level features work.
     // The default workspace/symbol limit of 128 would cut symbol searches short.
@@ -613,11 +975,11 @@ void add_bundled(std::vector<Config>& result, const fs::path& root, const std::s
         {"typescript", J::Object{{"tsserver", J::Object{{"log", "off"}}}, {"disableAutomaticTypeAcquisition", true}}},
         {"javascript", J::Object{{"tsserver", J::Object{{"log", "off"}}}}}};
     add(bundled_server("javascript"),
-        {utf8((typescript / L"node_modules" / L"typescript-language-server" / L"lib" / L"cli.mjs").wstring()), "--stdio"},
+        {utf8(path_text((typescript / L"node_modules" / L"typescript-language-server" / L"lib" / L"cli.mjs"))), "--stdio"},
         typescript_settings,
         J::Object{{"disableAutomaticTypingAcquisition", true},
                   {"hostInfo", "shgrep"},
-                  {"tsserver", J::Object{{"fallbackPath", utf8((typescript / L"node_modules" / L"typescript" / L"lib").wstring())},
+                  {"tsserver", J::Object{{"fallbackPath", utf8(path_text((typescript / L"node_modules" / L"typescript" / L"lib")))},
                                          {"logVerbosity", "off"}}},
                   {"preferences", J::Object{{"includeCompletionsForModuleExports", false}}}});
     if (!result.empty() && result.back().language == "javascript") {
@@ -631,19 +993,20 @@ void add_bundled(std::vector<Config>& result, const fs::path& root, const std::s
         config.workspace_roots = context.allowed_roots;
         if (config.workspace_roots.empty()) config.workspace_roots.push_back(root);
         for (auto& workspace : config.workspace_roots)
-            workspace = source_descriptor(context, utf8(workspace.wstring())).path;
+            workspace = source_descriptor(context, utf8(path_text(workspace))).path;
         std::sort(config.workspace_roots.begin(), config.workspace_roots.end());
         config.root = fs::absolute(config.workspace_roots.front()).lexically_normal();
-        std::string identity = utf8(executable_directory().wstring());
+        std::string identity = utf8(path_text(executable_directory()));
         for (const auto& ext : config.extensions) identity += "|" + ext;
-        for (const auto& workspace : config.workspace_roots) identity += "\n" + lower(utf8(fs::absolute(workspace).wstring()));
+        for (const auto& workspace : config.workspace_roots) identity += "\n" + path_key(fs::absolute(workspace));
         config.key = "workspace:javascript:" + source_text_digest(identity);
     }
     // SAFETY: package restore would write obj\ folders into the workspace and fetch packages from the network;
     //   without it, projects whose packages were never restored lack those references.
+#if defined(_WIN32)
     if (const DotNet dotnet = find_dotnet(); dotnet.problem.empty()) {
         // A different dotnet is a new variant, so the server restarts on it; the status shows which one is used.
-        const std::string dotnet_root = utf8(dotnet.root.wstring());
+        const std::string dotnet_root = utf8(path_text(dotnet.root));
         // SAFETY (#51): Roslyn restores projects automatically and restores a hidden "Canonical.csproj" for files
         //   outside any project (file-based programs); both contact NuGet feeds and rewrite obj\ files. Both options
         //   are global, so Roslyn asks for them as "projects.<name>"; the "csharp|projects" copy covers older servers.
@@ -657,53 +1020,71 @@ void add_bundled(std::vector<Config>& result, const fs::path& root, const std::s
             J::Object{}, {offline_feed}, dotnet_root, J::Object{{"dotnet_root", dotnet_root}});
         if (!result.empty() && result.back().language == "csharp") {
             auto& config = result.back();
-            config.environment.emplace_back(L"DOTNET_ROOT", dotnet.root.wstring());
+            config.environment.emplace_back(L"DOTNET_ROOT", path_text(dotnet.root));
             config.environment.emplace_back(L"DOTNET_CLI_TELEMETRY_OPTOUT", L"1");
             config.environment.emplace_back(L"DOTNET_SKIP_FIRST_TIME_EXPERIENCE", L"1");
             config.environment.emplace_back(L"DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE", L"1");
             // MSBuild reads environment variables as properties: restores use only local folders (see above).
+#if defined(__linux__)
+            std::wstring packages;
+            if (const auto configured = environment_value("NUGET_PACKAGES"); !configured.empty()) packages = wide(configured);
+            else if (const auto home = environment_value("HOME"); !home.empty())
+                packages = path_text(fs::path(home) / ".nuget" / "packages");
+#else
             std::wstring packages(32768, L'\0');
             DWORD length = GetEnvironmentVariableW(L"NUGET_PACKAGES", packages.data(), static_cast<DWORD>(packages.size()));
             if (length && length < packages.size()) packages.resize(length);
             else {
                 length = GetEnvironmentVariableW(L"USERPROFILE", packages.data(), static_cast<DWORD>(packages.size()));
                 packages = length && length < packages.size()
-                    ? (fs::path(packages.substr(0, length)) / L".nuget" / L"packages").wstring() : std::wstring();
+                    ? path_text((fs::path(packages.substr(0, length)) / L".nuget" / L"packages")) : std::wstring();
             }
+#endif
             config.environment.emplace_back(L"RestoreSources",
-                packages.empty() ? offline_feed.wstring() : packages + L";" + offline_feed.wstring());
+                packages.empty() ? path_text(offline_feed) : packages + L";" + path_text(offline_feed));
             config.managed_projects = true;
+#if defined(__linux__)
+            config.dotnet = dotnet.root / "dotnet";
+#else
             config.dotnet = dotnet.root / L"dotnet.exe";
+#endif
             config.workspace_roots = context.allowed_roots;
             if (config.workspace_roots.empty()) config.workspace_roots.push_back(root);
             for (auto& workspace : config.workspace_roots)
-                workspace = source_descriptor(context, utf8(workspace.wstring())).path;
+                workspace = source_descriptor(context, utf8(path_text(workspace))).path;
             std::sort(config.workspace_roots.begin(), config.workspace_roots.end());
             config.root = fs::absolute(config.workspace_roots.front()).lexically_normal();
-            std::string identity = utf8(executable_directory().wstring()) + dotnet_root;
-            for (const auto& workspace : config.workspace_roots) identity += "\n" + lower(utf8(fs::absolute(workspace).wstring()));
+            std::string identity = utf8(path_text(executable_directory())) + dotnet_root;
+            for (const auto& workspace : config.workspace_roots) identity += "\n" + path_key(fs::absolute(workspace));
             config.key = "managed:csharp:" + source_text_digest(identity);
         }
     }
+#endif
 }
 std::vector<Config> configs_from_disk(const fs::path& root, const SearchContext& context,
                                       const std::shared_ptr<std::atomic_bool>& cancelled, bool cpp_setup) {
     const fs::path path = root / L".shgrep" / L"lsp.json";
-    std::wstring metadata_path = path.wstring();
+    std::vector<Config> result;
+    std::set<std::string> owned_extensions;
+#if defined(__linux__)
+    const bool absent = !metadata_exists(path);
+#else
+    std::wstring metadata_path = path_text(path);
     if (!metadata_path.starts_with(L"\\\\?\\")) {
         if (metadata_path.starts_with(L"\\\\")) metadata_path = L"\\\\?\\UNC\\" + metadata_path.substr(2);
         else metadata_path = L"\\\\?\\" + metadata_path;
     }
-    std::vector<Config> result;
-    std::set<std::string> owned_extensions;
+
     const DWORD attributes = GetFileAttributesW(metadata_path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) fail("cannot inspect .shgrep/lsp.json");
-        add_bundled(result, root, owned_extensions, context, true, cancelled, cpp_setup);
+    const bool absent = attributes == INVALID_FILE_ATTRIBUTES;
+    if (absent && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+        fail("cannot inspect .shgrep/lsp.json");
+#endif
+    if (absent) {
+        add_bundled(result, root, owned_extensions, context, true, cancelled, cpp_setup, false);
         return result;
     }
-    const SourceText file = read_source_text(context, utf8(path.wstring()));
+    const SourceText file = read_source_text(context, utf8(path_text(path)));
     const J json = J::parse(file.text);
     const J* servers = json.get("servers");
     if (!servers) fail(".shgrep/lsp.json needs a servers array");
@@ -731,10 +1112,16 @@ std::vector<Config> configs_from_disk(const fs::path& root, const SearchContext&
         if (const J* ignored = server.get("ignored_paths")) {
             for (const auto& item : ignored->array()) {
                 std::string pattern = item.string();
+#if defined(_WIN32)
                 std::replace(pattern.begin(), pattern.end(), '\\', '/');
+#endif
                 while (!pattern.empty() && pattern.back() == '/') pattern.pop_back();
                 const size_t start = !pattern.empty() && pattern.front() == '!' ? 1 : 0;
-                if (start == pattern.size() || pattern[start] == '/' || pattern.find(':') != std::string::npos)
+                if (start == pattern.size() || pattern[start] == '/'
+#if defined(_WIN32)
+                    || pattern.find(':') != std::string::npos
+#endif
+                )
                     fail("ignored_paths entries must be nonempty relative patterns");
                 for (size_t part = start; part <= pattern.size();) {
                     const size_t end = pattern.find('/', part);
@@ -744,17 +1131,25 @@ std::vector<Config> configs_from_disk(const fs::path& root, const SearchContext&
                     if (end == std::string::npos) break;
                     part = end + 1;
                 }
-                config.ignored_paths.push_back(lower(std::move(pattern)));
+                config.ignored_paths.push_back(path_case(std::move(pattern)));
             }
         }
         if (const J* p = server.get("initialization_options")) config.initialization = *p;
         config.indexes_workspace = flag(server, "indexes_workspace", false);
         if (const J* p = server.get("settings")) config.settings = *p;
-        config.key = lower(utf8(root.wstring())) + ":" + file.sha256 + ":" + std::to_string(result.size());
+        config.key = path_key(root) + ":" + file.sha256 + ":" + std::to_string(result.size());
         result.push_back(std::move(config));
     }
-    if (flag(json, "bundled", true))
-        add_bundled(result, root, owned_extensions, context, flag(json, "cmake_configure", true), cancelled, cpp_setup);
+    if (flag(json, "bundled", true)) {
+        // CONTRACT: "index" selects what clangd does with the workspace. "none" (the default) answers from the
+        //   translation unit a request names; "workspace" also builds a project index so references and call hierarchy
+        //   reach files no request opened. Anything else is refused rather than guessed.
+        const std::string index_mode = lower(str(json, "index", "none"));
+        if (index_mode != "none" && index_mode != "workspace")
+            fail(".shgrep/lsp.json index must be \"none\" or \"workspace\"");
+        add_bundled(result, root, owned_extensions, context, flag(json, "cmake_configure", true), cancelled, cpp_setup,
+                    index_mode == "workspace");
+    }
     return result;
 }
 // `cancelled`: the request's flag, or null where the caller has none (its deadline still bounds the C++ setup).
@@ -773,9 +1168,14 @@ Config project_profile(Config config, const SourceText& source, const SearchCont
                 // Separate instances only for distinct SDK selection profiles, never per repository or solution.
                 for (fs::path parent = source.path.parent_path();;) {
                     const fs::path path = parent / L"global.json";
+#if defined(__linux__)
+                    const bool exists = metadata_exists(path);
+#else
                     const DWORD attributes = GetFileAttributesW(path.c_str());
-                    if (attributes != INVALID_FILE_ATTRIBUTES) {
-                        const auto snapshot = read_source_text(context, utf8(path.wstring()));
+                    const bool exists = attributes != INVALID_FILE_ATTRIBUTES;
+#endif
+                    if (exists) {
+                        const auto snapshot = read_source_text(context, utf8(path_text(path)));
                         const J global = J::parse(snapshot.text);
                         if (const J* sdk = global.get("sdk")) {
                             config.key += ":sdk:" + source_text_digest(sdk->dump());
@@ -784,8 +1184,10 @@ Config project_profile(Config config, const SourceText& source, const SearchCont
                         }
                         break;
                     }
+#if defined(_WIN32)
                     if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
-                        fail("cannot inspect SDK selection file " + utf8(path.wstring()));
+                        fail("cannot inspect SDK selection file " + utf8(path_text(path)));
+#endif
                     if (parent == source.root || parent == parent.parent_path()) break;
                     parent = parent.parent_path();
                 }
@@ -797,38 +1199,49 @@ Config project_profile(Config config, const SourceText& source, const SearchCont
         fs::path library;
         for (fs::path parent = source.path.parent_path();; parent = parent.parent_path()) {
             const fs::path package = parent / L"node_modules" / L"typescript" / L"package.json";
+#if defined(__linux__)
+            const bool exists = metadata_exists(package);
+#else
             const DWORD attributes = GetFileAttributesW(package.c_str());
-            if (attributes != INVALID_FILE_ATTRIBUTES) {
+            const bool exists = attributes != INVALID_FILE_ATTRIBUTES;
+#endif
+            if (exists) {
                 try {
-                    const J json = J::parse(read_source_text(context, utf8(package.wstring())).text);
+                    const J json = J::parse(read_source_text(context, utf8(path_text(package))).text);
                     version = str(json, "version");
                     if (version.empty()) fail("TypeScript package has no version");
                     library = package.parent_path() / L"lib";
                 } catch (const std::exception& error) {
-                    throw LspFailure("cannot select the TypeScript server for " + utf8(package.wstring()) + ": " + error.what());
+                    throw LspFailure("cannot select the TypeScript server for " + utf8(path_text(package)) + ": " + error.what());
                 }
                 break;
             }
+#if defined(_WIN32)
             const DWORD error = GetLastError();
             if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
-                throw LspFailure("cannot inspect the TypeScript package " + utf8(package.wstring()) +
+                throw LspFailure("cannot inspect the TypeScript package " + utf8(path_text(package)) +
                      " (Windows error " + std::to_string(error) + ")");
+#endif
             if (parent == source.root || parent == parent.parent_path()) break;
         }
         config.key += ":ts:" + version;
         if (!library.empty() && std::holds_alternative<J::Object>(config.initialization.value)) {
             auto& tsserver = std::get<J::Object>(config.initialization.value)["tsserver"];
             if (!std::holds_alternative<J::Object>(tsserver.value)) tsserver = J::Object{};
-            std::get<J::Object>(tsserver.value)["path"] = utf8(library.wstring());
+            std::get<J::Object>(tsserver.value)["path"] = utf8(path_text(library));
         }
     }
     return config;
 }
 std::optional<Config> configuration(const SourceText& source, const SearchContext& context,
-                                   const std::shared_ptr<std::atomic_bool>& cancelled) {
+                                   const std::shared_ptr<std::atomic_bool>& cancelled, bool prepare_cpp = true) {
     const std::string ext = language_extension(source.path);
+#if defined(__linux__)
+    if (ext == ".cs" || ext == ".csx")
+        fail("C# support is deferred and unavailable in Linux thin");
+#endif
     const auto& cpp = bundled_server("cpp").extensions;
-    const bool cpp_setup = std::find(cpp.begin(), cpp.end(), ext) != cpp.end();
+    const bool cpp_setup = prepare_cpp && std::find(cpp.begin(), cpp.end(), ext) != cpp.end();
     for (auto& config : configs(source.root, context, cancelled, cpp_setup))
         if (std::find(config.extensions.begin(), config.extensions.end(), ext) != config.extensions.end())
             return project_profile(std::move(config), source, context);
@@ -849,7 +1262,7 @@ std::string missing_bundled(const SourceText& source) {
                    " is turned off by \"bundled\": false in .shgrep/lsp.json and no server there handles " + ext;
         }
         return std::string("no language server for ") + ext + " files: the bundled " + server.name + " is not installed; shgrep " +
-               "expects it at " + (base.empty() ? std::string("lsp\\ beside shgrep.exe") : utf8((base / server.executable).wstring())) +
+               "expects it at " + (base.empty() ? std::string("lsp\\ beside shgrep.exe") : utf8(path_text((base / server.executable)))) +
                ". Download the bundled servers there with: " + fetch_command() + " (or add a server to .shgrep/lsp.json)";
     }
     return {};
@@ -944,7 +1357,9 @@ std::string body(const SourceText& source, Range r) {
 }
 
 bool file_glob(std::wstring pattern, std::wstring path, bool insensitive) {
+#if defined(_WIN32)
     std::replace(path.begin(), path.end(), L'\\', L'/');
+#endif
     if (insensitive) {
         for (auto& c : path) c = static_cast<wchar_t>(std::towlower(c));
         for (auto& c : pattern) c = static_cast<wchar_t>(std::towlower(c));
@@ -996,9 +1411,39 @@ bool file_glob(std::wstring pattern, std::wstring path, bool insensitive) {
 
 // The .gitignore/.ignore and dot-name rules source walks apply, for one path the watcher reported.
 bool walk_skips(const fs::path& root, const fs::path& path) {
-    std::wstring prefix = root.lexically_normal().wstring();
-    const std::wstring full = path.lexically_normal().wstring();
-    if (!prefix.ends_with(L"\\")) prefix += L"\\";
+#if defined(__linux__)
+    const auto relative = path.lexically_normal().lexically_relative(root.lexically_normal());
+    if (relative.empty() || relative.is_absolute()) return true;
+    std::vector<std::string> parts;
+    for (const auto& part : relative) {
+        const auto name = part.native();
+        if (name.empty() || name == "." || name == ".." || name.front() == '.') return true;
+        parts.push_back(name);
+    }
+    if (parts.empty()) return true;
+    try {
+        auto directory = posix_fs::open_directory(root);
+        std::shared_ptr<const IgnoreScope> scope;
+        std::string base;
+        for (size_t at = 0; at < parts.size(); ++at) {
+            auto next = std::make_shared<IgnoreScope>();
+            next->parent = scope;
+            read_ignore_rules({}, base, true, true, next->rules, directory.value);
+            if (!next->rules.empty()) scope = std::move(next);
+            const auto child = base.empty() ? parts[at] : base + "/" + parts[at];
+            const bool folder = at + 1 < parts.size();
+            if (ignored_path(scope.get(), child, folder)) return true;
+            if (!folder) return false;
+            directory = posix_fs::child_directory(directory.value, parts[at]);
+            base = child;
+        }
+    } catch (const std::runtime_error&) { return true; }
+    return true;
+#else
+
+    std::wstring prefix = path_text(root.lexically_normal());
+    const std::wstring full = path_text(path.lexically_normal());
+    if (prefix.empty() || prefix.back() != path_separator) prefix += path_separator;
     if (full.size() <= prefix.size() || CompareStringOrdinal(full.data(), static_cast<int>(prefix.size()), prefix.data(),
                                                               static_cast<int>(prefix.size()), TRUE) != CSTR_EQUAL) return true;
     const std::wstring relative = full.substr(prefix.size());
@@ -1044,6 +1489,8 @@ bool walk_skips(const fs::path& root, const fs::path& path) {
         base = child;
         start = slash + 1;
     }
+
+#endif
 }
 // The identifier the request points at; rename and reference checks compare index ranges against it.
 std::string identifier_at(const std::string& text, Position at) {
@@ -1060,6 +1507,11 @@ std::string identifier_at(const std::string& text, Position at) {
 // What tools/egress_firewall.ps1 recorded for program: "blocked", "not blocked", or no record. It reads the script's
 // egress-block.json beside shgrep.exe or the bundled servers; it does not query the live firewall.
 std::string firewall_record(const fs::path& program) {
+#if defined(__linux__)
+    (void)program;
+    return "Linux firewall state unverified; Windows firewall records do not apply";
+#else
+
     static std::mutex mutex;
     static std::string loaded_stamp;
     static std::set<std::string> programs;
@@ -1069,7 +1521,7 @@ std::string firewall_record(const fs::path& program) {
         WIN32_FILE_ATTRIBUTE_DATA data{};
         if (!GetFileAttributesExW(marker.c_str(), GetFileExInfoStandard, &data) ||
             (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) continue;
-        const std::string stamp = lower(utf8(marker.wstring())) + ":" + std::to_string(data.ftLastWriteTime.dwHighDateTime) +
+        const std::string stamp = path_key(marker) + ":" + std::to_string(data.ftLastWriteTime.dwHighDateTime) +
             ":" + std::to_string(data.ftLastWriteTime.dwLowDateTime) + ":" + std::to_string(data.nFileSizeLow);
         std::lock_guard lock(mutex);
         if (stamp != loaded_stamp) {
@@ -1081,20 +1533,28 @@ std::string firewall_record(const fs::path& program) {
                 const J json = J::parse(text);
                 if (const J* listed = json.get("programs"))
                     for (const auto& item : listed->array())
-                        programs.insert(lower(utf8(fs::path(wide(item.string())).lexically_normal().wstring())));
+                        programs.insert(lower(utf8(path_text(native_path(item.string()).lexically_normal()))));
             } catch (const std::exception&) {
-                return "firewall record unreadable: " + utf8(marker.wstring());
+                return "firewall record unreadable: " + utf8(path_text(marker));
             }
             loaded_stamp = stamp;
         }
-        return programs.contains(lower(utf8(program.lexically_normal().wstring()))) ? "block rule recorded; live firewall state unverified" : "no block rule recorded for this program";
+        return programs.contains(path_key(program.lexically_normal())) ? "block rule recorded; live firewall state unverified" : "no block rule recorded for this program";
     }
     return "no firewall rules recorded; run tools/egress_firewall.ps1 as administrator";
+
+#endif
 }
 class Session {
     // Every failure inside a session is the server's, not the caller's.
     [[noreturn]] static void fail(const std::string& s) { throw LspFailure(s); }
-    Handle input_, output_, process_, job_;
+    Handle input_, output_;
+#if defined(__linux__)
+    std::unique_ptr<PosixProcess> process_;
+    std::atomic_bool io_stopping_{true};
+#else
+    Handle process_, job_;
+#endif
     std::thread reader_, writer_;
     std::mutex writer_mutex_;
     std::timed_mutex sender_mutex_;
@@ -1176,12 +1636,11 @@ class Session {
     void reset_watches() { watch_.reset(); extra_watches_.clear(); }
     // The workspace root holding path, for ignore rules; the session root when none does.
     fs::path root_of(const fs::path& path) const {
-        const std::wstring full = path.lexically_normal().wstring();
+        const auto full = path_text(path.lexically_normal());
         for (const auto& root : config.workspace_roots) {
-            std::wstring prefix = root.lexically_normal().wstring();
-            if (!prefix.ends_with(L"\\")) prefix += L"\\";
-            if (full.size() > prefix.size() && CompareStringOrdinal(full.data(), static_cast<int>(prefix.size()),
-                    prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL) return root;
+            auto prefix = path_text(root.lexically_normal());
+            if (prefix.empty() || prefix.back() != path_separator) prefix += path_separator;
+            if (full.size() > prefix.size() && path_prefix(full, prefix)) return root;
         }
         return config.root;
     }
@@ -1190,7 +1649,7 @@ class Session {
     struct Document { std::string hash, uri; int64_t version; Position end; };
     std::map<std::wstring, Document, PathLess> documents_;
 
-    static std::wstring diagnostic_key(const fs::path& path) { return path.lexically_normal().make_preferred().wstring(); }
+    static std::wstring diagnostic_key(const fs::path& path) { return path_text(path.lexically_normal().make_preferred()); }
     static std::string bounded_progress_text(std::string text, size_t maximum) {
         if (text.size() > maximum) {
             size_t cut = maximum;
@@ -1208,23 +1667,48 @@ class Session {
         }
         if (closed) diagnosed_.erase(key);
     }
+    bool has_process() const {
+#if defined(__linux__)
+        return static_cast<bool>(process_);
+#else
+        return process_.h != nullptr;
+#endif
+    }
+#if defined(__linux__)
+    bool wait_pipe(int descriptor, short events) const {
+        while (!io_stopping_.load()) {
+            pollfd item{descriptor, events, 0};
+            const int ready = ::poll(&item, 1, 50);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0) return false;
+            if (!ready) continue;
+            return !io_stopping_.load() && (item.revents & (events | POLLHUP)) &&
+                !(item.revents & (POLLERR | POLLNVAL));
+        }
+        return false;
+    }
+#endif
     bool read_exact(char* data, size_t size) {
         while (size) {
+#if defined(__linux__)
+            if (!wait_pipe(output_.h, POLLIN)) return false;
+            const ssize_t got = ::read(output_.h, data, std::min<size_t>(size, 1u << 20));
+            if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (got <= 0) return false;
+#else
             DWORD got = 0;
             const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 20));
             if (!ReadFile(output_.h, data, chunk, &got, nullptr) || !got) return false;
-            data += got; size -= got;
+#endif
+            data += got; size -= static_cast<size_t>(got);
         }
         return true;
     }
     static bool path_within(const fs::path& child, const fs::path& parent) {
-        std::wstring prefix = parent.lexically_normal().wstring();
+        auto prefix = path_text(parent.lexically_normal());
         if (prefix.empty()) return false;
-        if (!prefix.ends_with(L"\\") && !prefix.ends_with(L"/")) prefix += L"\\";
-        const std::wstring candidate = child.lexically_normal().wstring();
-        return candidate.size() >= prefix.size() &&
-            CompareStringOrdinal(candidate.data(), static_cast<int>(prefix.size()), prefix.data(),
-                                 static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+        if (!prefix.ends_with(L"\\") && !prefix.ends_with(L"/")) prefix += path_separator;
+        return path_prefix(path_text(child.lexically_normal()), prefix);
     }
     // CONTRACT: messages_mutex_ held. Project load diagnostics arrive through window/logMessage.
     bool update_project_state_locked(std::string_view text) {
@@ -1254,8 +1738,8 @@ class Session {
         if (extension == std::string::npos) return false;
         const size_t path_end = extension + 7;
         if (path_end <= path_start || path_end - path_start > 2048) return false;
-        const std::wstring file = fs::path(wide(std::string(text.substr(path_start, path_end - path_start)))).lexically_normal().wstring();
-        if (!fs::path(file).is_absolute()) return false;
+        const std::wstring file = path_text(native_path(std::string(text.substr(path_start, path_end - path_start))).lexically_normal());
+        if (!native_path(file).is_absolute()) return false;
         if (!project_loads_.contains(file) && project_loads_.size() >= managed_tracking_limit_.load()) return false;
         const std::string message = bounded_progress_text(std::string(text), kMaxProgressMessage);
         project_loads_[file] = ProjectLoad{file, state, message};
@@ -1279,11 +1763,11 @@ class Session {
         size_t best_length = 0;
         for (const auto& [file, project] : project_loads_) {
             (void)file;
-            const fs::path project_file(project.file);
+            const fs::path project_file = native_path(project.file);
             const fs::path directory = project_file.parent_path();
-            if (directory.wstring().size() > best_length && path_within(source->path, directory)) {
+            if (path_text(directory).size() > best_length && path_within(source->path, directory)) {
                 best = &project;
-                best_length = directory.wstring().size();
+                best_length = path_text(directory).size();
             }
         }
         return best;
@@ -1397,7 +1881,7 @@ private:
                                     (kind == "report" && (last_progress_log_ == Clock::time_point{} ||
                                      now - last_progress_log_ >= std::chrono::seconds(5))))) {
                                     std::string line = "language server " + config.server + " (" + config.language +
-                                        ", root " + utf8(config.root.wstring()) + "): ";
+                                        ", root " + utf8(path_text(config.root)) + "): ";
                                     line += it->second.title.empty() ? "indexing" : it->second.title;
                                     if (!it->second.message.empty()) line += ": " + it->second.message;
                                     if (it->second.percentage >= 0) line += " " + std::to_string(it->second.percentage) + "%";
@@ -1473,6 +1957,7 @@ private:
                 messages_ready_.notify_one();
             }
         } catch (const std::exception& e) {
+            running_.store(false, std::memory_order_release);
             std::lock_guard lock(messages_mutex_);
             reader_error_ = e.what();
             messages_ready_.notify_all();
@@ -1488,12 +1973,30 @@ private:
                 frame = std::move(outgoing_);
             }
             bool ok = true;
+#if defined(__linux__)
+            try {
+                repl_ipc::detail::PipeSignalGuard signals;
+                size_t at = 0;
+                while (at < frame.size()) {
+                    if (!wait_pipe(input_.h, POLLOUT)) { ok = false; break; }
+                    const ssize_t put = ::write(input_.h, frame.data() + at,
+                        std::min<size_t>(frame.size() - at, 65536));
+                    if (put < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                    if (put <= 0) {
+                        if (put < 0 && errno == EPIPE) signals.broken_pipe();
+                        ok = false; break;
+                    }
+                    at += static_cast<size_t>(put);
+                }
+            } catch (...) { ok = false; }
+#else
             for (size_t offset = 0; offset < frame.size();) {
                 DWORD written = 0;
                 const DWORD size = static_cast<DWORD>(std::min<size_t>(frame.size() - offset, 1u << 20));
                 if (!WriteFile(input_.h, frame.data() + offset, size, &written, nullptr) || !written) { ok = false; break; }
                 offset += written;
             }
+#endif
             {
                 std::lock_guard lock(writer_mutex_);
                 write_ok_ = ok; write_done_ = true;
@@ -1516,10 +2019,13 @@ private:
             writer_ready_.wait_for(lock, std::chrono::milliseconds(10));
             control.check();
         }
-        if (!write_ok_) fail("cannot write to language server");
+        if (!write_ok_) {
+            running_.store(false, std::memory_order_release);
+            throw ServerUnavailable("cannot write to language server " + config.server);
+        }
     }
     J setting(const std::string& section) const {
-        J value = config.settings;
+        J value = runtime_settings_;
         size_t start = 0;
         while (start < section.size()) {
             const size_t end = section.find('.', start);
@@ -1544,9 +2050,9 @@ private:
             J::Array folders;
             if (!config.workspace_roots.empty()) {
                 for (const auto& root : config.workspace_roots)
-                    folders.emplace_back(J::Object{{"uri", uri(root)}, {"name", utf8(root.filename().wstring())}});
+                    folders.emplace_back(J::Object{{"uri", uri(root)}, {"name", utf8(path_text(root.filename()))}});
             } else {
-                folders.emplace_back(J::Object{{"uri", uri(config.root)}, {"name", utf8(config.root.filename().wstring())}});
+                folders.emplace_back(J::Object{{"uri", uri(config.root)}, {"name", utf8(path_text(config.root.filename()))}});
             }
             result = std::move(folders);
         } else if (method == "workspace/applyEdit") {
@@ -1598,10 +2104,93 @@ private:
     std::string project_discovery_error_;
     Clock::time_point project_discovery_last_user_{};
     std::atomic<size_t> managed_tracking_limit_{kMaxTrackedProjects};
+    // Projects the running C# server was given with project/open, by project_key, with the revision each had then.
+    //   Guarded by the session mutex.
+    std::map<std::wstring, std::string, PathLess> loaded_projects_;
+    // Projects added to a running server (add_projects) that have not yet reported loaded or failed; messages_mutex_.
+    std::set<std::wstring, PathLess> added_projects_;
+    Clock::time_point added_projects_at_{};  // the latest addition; messages_mutex_
+    // How long an addition may show no load activity before the server counts as ignoring it.
+    static constexpr auto kAddedProjectsGrace = std::chrono::seconds(20);
+    bool add_projects_unsupported_ = false;  // the server ignored an addition; growth restarts it from then on
+    std::optional<std::string> toolchain_;   // dotnet_toolchain(config.dotnet), computed on first use
+    std::atomic_bool running_{false};        // process_ is set: written under the session mutex, read by running()
+    static std::wstring project_key(const fs::path& value) {
+#if defined(__linux__)
+        return wide(path_key(value.lexically_normal()));
+#else
+
+        std::wstring text = path_text(value.lexically_normal());
+        if (text.starts_with(L"\\\\?\\UNC\\")) text = L"\\\\" + text.substr(8);
+        else if (text.starts_with(L"\\\\?\\")) text.erase(0, 4);
+        std::replace(text.begin(), text.end(), L'/', L'\\');
+        return text;
+    
+#endif
+    }
+    // CONTRACT: messages_mutex_ held. True while a project added to the running server has not reported loaded or failed;
+    //   the index is not ready until then, so cross-file answers never miss the added project.
+    bool added_projects_due_locked() const {
+        return std::any_of(added_projects_.begin(), added_projects_.end(), [&](const std::wstring& key) {
+            const auto* load = managed_project_load_locked(native_path(key));
+            return !load || (load->state != "loaded" && load->state != "failed");
+        });
+    }
+    // CONTRACT: session mutex held. True when projects added kAddedProjectsGrace ago show no load activity at all and the
+    //   server reports no work in progress: it ignored the addition, so only a restart loads them.
+    bool added_projects_stalled() {
+        std::lock_guard lock(messages_mutex_);
+        std::erase_if(added_projects_, [&](const std::wstring& key) {
+            const auto* load = managed_project_load_locked(native_path(key));
+            return load && (load->state == "loaded" || load->state == "failed");
+        });
+        if (added_projects_.empty() || Clock::now() - added_projects_at_ < kAddedProjectsGrace || !progress_.empty())
+            return false;
+        return std::none_of(added_projects_.begin(), added_projects_.end(),
+            [&](const std::wstring& key) { return managed_project_load_locked(native_path(key)) != nullptr; });
+    }
+    // PERF: a request whose project the running C# server lacks adds it with another project/open instead of restarting
+    //   the server, which reloaded every open project (1-3 s each; minutes in a large solution). Roslyn loads projects
+    //   sent after start in addition to those it has. Projects the request no longer needs stay loaded until the server
+    //   stops. CONTRACT: session mutex held, server running. False when only a restart fits: a loaded project's files
+    //   changed, failed to evaluate or left the workspace; an earlier addition was ignored; or the loaded set would pass
+    //   the project budget (a restart then loads only the requested projects).
+    bool add_projects(const Control& control) {
+        if (add_projects_unsupported_) return false;
+        for (const auto& [key, revision] : loaded_projects_)
+            if (project_pool_->revision(native_path(key)) != revision) return false;
+        std::vector<fs::path> added;
+        for (const auto& path : project_pool_->requested())
+            if (!loaded_projects_.contains(project_key(path))) added.push_back(path);
+        if (added.empty()) return true;
+        if (loaded_projects_.size() + added.size() > config.project_budget) return false;
+        J::Array projects;
+        for (const auto& path : added) projects.emplace_back(uri(path));
+        notify("project/open", J::Object{{"projects", std::move(projects)}}, control);
+        {
+            std::lock_guard lock(messages_mutex_);
+            for (const auto& path : added) added_projects_.insert(project_key(path));
+            added_projects_at_ = Clock::now();
+            ready_ = false;
+            last_activity_ = Clock::now();
+        }
+        for (const auto& path : added) loaded_projects_[project_key(path)] = project_pool_->revision(path);
+        index_log(false, "language server " + config.server + " (" + config.language + "): added " +
+                             std::to_string(added.size()) + " project(s) to the running server");
+        return true;
+    }
+    const std::string& toolchain() {
+        if (!toolchain_) toolchain_ = dotnet_toolchain(config.dotnet);
+        return *toolchain_;
+    }
 public:
     Config config;
     std::timed_mutex mutex;
     explicit Session(Config value) : config(std::move(value)) {
+#if defined(__linux__)
+        if (config.managed_projects || config.language == "csharp")
+            fail("C# support is deferred and unavailable in Linux thin");
+#endif
         project_base_command_ = config.command;
         if (config.managed_projects) {
             project_reaper_ = std::jthread([this](std::stop_token stop) {
@@ -1627,12 +2216,10 @@ public:
                         project_discovery_last_user_ = {};
                         continue;
                     }
-                    if (project_pool_->expire_idle(now, std::chrono::milliseconds(config.project_idle_ms))) {
-                        this->stop();
-                        project_pool_->unloaded();
-                        project_fingerprint_.clear();
-                        continue;
-                    }
+                    // A project unused for project_idle_ms leaves the requested set; the running server keeps it loaded
+                    // (add_projects), so this never restarts the server. The whole server stops when no request came
+                    // for project_idle_ms (above) or when the loaded set passes the project budget.
+                    (void)project_pool_->expire_idle(now, std::chrono::milliseconds(config.project_idle_ms));
                     if (!project_pool_->unevaluated() || !project_discovery_context_ || !project_discovery_focus_ ||
                         !project_discovery_error_.empty()) continue;
                     auto cancelled = std::make_shared<std::atomic_bool>(false);
@@ -1656,18 +2243,36 @@ public:
         stop();
     }
     void stop() noexcept {
+#if defined(__linux__)
+        io_stopping_.store(true);
+        if (process_) process_->terminate();
+#else
         if (job_.h) TerminateJobObject(job_.h, 0);
         else if (process_.h) TerminateProcess(process_.h, 0);
+#endif
         {
             std::lock_guard lock(writer_mutex_);
             writer_stopping_ = true; write_done_ = true; write_ok_ = false;
         }
         writer_ready_.notify_all();
-        if (writer_.joinable()) { CancelSynchronousIo(writer_.native_handle()); writer_.join(); }
+        if (writer_.joinable()) { 
+#if defined(_WIN32)
+            CancelSynchronousIo(writer_.native_handle());
+#endif
+            writer_.join(); }
         input_.reset();
-        if (reader_.joinable()) { CancelSynchronousIo(reader_.native_handle()); reader_.join(); }
-        output_.reset(); process_.reset(); job_.reset();
+        if (reader_.joinable()) { 
+#if defined(_WIN32)
+            CancelSynchronousIo(reader_.native_handle());
+#endif
+            reader_.join(); }
+        output_.reset(); process_.reset();
+#if defined(_WIN32)
+        job_.reset();
+#endif
+        running_.store(false, std::memory_order_release);
         process_started_at_ = {};
+        loaded_projects_.clear();
         last_request_ticks_.store(0, std::memory_order_relaxed);
         documents_.clear();
         std::lock_guard lock(messages_mutex_);
@@ -1676,6 +2281,7 @@ public:
         status_seen_ = false; quiescent_ = true; announces_status_ = false; ready_ = false; ever_ready_ = false; roslyn_projects_ready_ = false;
         status_message_.clear(); status_health_.clear(); roslyn_project_error_.clear(); project_loads_.clear(); latest_project_state_.clear();
         latest_project_message_.clear(); latest_project_file_.clear(); progress_.clear(); last_activity_ = {}; initialized_at_ = {};
+        added_projects_.clear(); added_projects_at_ = {};
         reset_watches(); pinned_.clear(); recent_.clear();
         { sync::LockGuard registrations_lock(registrations_mutex_); registrations_.clear(); registration_bytes_ = 0; }
         capabilities_ = J::Object{};
@@ -1691,7 +2297,7 @@ public:
                     {
                         std::unique_lock lock(messages_mutex_);
                         if (messages_.empty()) {
-                            if (!reader_error_.empty()) fail(reader_error_);
+                            if (!reader_error_.empty()) throw ServerUnavailable(config.server + ": " + reader_error_);
                             messages_ready_.wait_for(lock, std::chrono::milliseconds(10));
                             continue;
                         }
@@ -1732,7 +2338,8 @@ public:
     // worker). Answers come back in the order of `params`; an error reply leaves that entry null and puts the server's
     // message in errors[i]. ContentModified (-32801) is retried up to twice, like request().
     std::vector<J> request_many(const std::string& method, const std::vector<J>& params, std::vector<std::string>& errors,
-                                const Control& control) {
+                                const Control& control,
+                                const std::function<void(size_t, const J&, const std::string&)>& on_result = {}) {
         std::vector<J> results(params.size());
         errors.assign(params.size(), {});
         std::vector<int> attempts(params.size(), 0);
@@ -1749,7 +2356,7 @@ public:
             {
                 std::unique_lock lock(messages_mutex_);
                 if (messages_.empty()) {
-                    if (!reader_error_.empty()) fail(reader_error_);
+                    if (!reader_error_.empty()) throw ServerUnavailable(config.server + ": " + reader_error_);
                     messages_ready_.wait_for(lock, std::chrono::milliseconds(10));
                     continue;
                 }
@@ -1771,14 +2378,17 @@ public:
                     continue;
                 }
                 errors[index] = "language server " + method + ": " + str(*error, "message", error->dump());
+                if (on_result) on_result(index, results[index], errors[index]);
                 continue;
             }
             const J* result = message.get("result");
             if (!result) {
                 errors[index] = "invalid LSP response to " + method;
+                if (on_result) on_result(index, results[index], errors[index]);
                 continue;
             }
             results[index] = *result;
+            if (on_result) on_result(index, results[index], errors[index]);
         }
         return results;
     }
@@ -1786,7 +2396,8 @@ public:
     // call opens are closed again after their window, so the server never holds more than `window` extra files; files
     // that were already open stay open. raw[i] is the server's answer for sources[i]; errors[i] is set instead on failure.
     void outline_batch(const std::vector<SourceText>& sources, size_t window, std::vector<J>& raw,
-                       std::vector<std::string>& errors, const Control& control) {
+                       std::vector<std::string>& errors, const Control& control,
+                       const std::function<void(size_t, const J&, const std::string&)>& on_result = {}) {
         require("documentSymbolProvider");
         raw.assign(sources.size(), J());
         errors.assign(sources.size(), {});
@@ -1803,13 +2414,16 @@ public:
                 std::vector<J> params;
                 params.reserve(last - first);
                 for (size_t i = first; i < last; ++i) {
-                    const std::wstring key = sources[i].path.wstring();
+                    const std::wstring key = path_text(sources[i].path);
                     if (documents_.find(key) == documents_.end()) opened.push_back(key);
                     sync_one(sources[i], control);
                     params.push_back(J::Object{{"textDocument", J::Object{{"uri", documents_.at(key).uri}}}});
                 }
                 std::vector<std::string> window_errors;
-                std::vector<J> answers = request_many("textDocument/documentSymbol", params, window_errors, control);
+                std::vector<J> answers = request_many("textDocument/documentSymbol", params, window_errors, control,
+                    [&](size_t i, const J& answer, const std::string& error) {
+                        if (on_result) on_result(first + i, answer, error);
+                    });
                 for (size_t i = first; i < last; ++i) {
                     raw[i] = std::move(answers[i - first]);
                     errors[i] = std::move(window_errors[i - first]);
@@ -1828,6 +2442,7 @@ public:
     void start(const Control& control, const SearchContext* context = nullptr, const SourceText* primary = nullptr,
                bool reverse = false, bool whole_workspace = false, bool require_complete = false,
                bool background = false) {
+        if (has_process() && !running()) stop();
         if (config.managed_projects && context) {
             if (!background) {
                 project_discovery_error_.clear();
@@ -1849,7 +2464,7 @@ public:
                     control.check();
                     return project_profile(config, project, workspace).key == config.key;
                 }, [&] { control.check(); }, control.cancelled, std::chrono::milliseconds(config.project_idle_ms),
-                config.project_budget, control.deadline, !background);
+                config.project_budget, control.deadline, !background, toolchain());
             project_partial_ = plan.partial;
             project_syntax_only_ = plan.syntax_only;
             managed_tracking_limit_.store(std::max(kMaxTrackedProjects, plan.projects.size() + kMaxTrackedProjects));
@@ -1860,27 +2475,38 @@ public:
                     (why.empty() ? std::string() : ". Blocking:" + why),
                     J::Object{{"code", "project_loading"}, {"reason", "incomplete_project_graph"}, {"project_loading", project_pool_->status()}});
             }
-            if (plan.fingerprint != project_fingerprint_) {
+            if (has_process() && added_projects_stalled()) {
+                add_projects_unsupported_ = true;
+                index_log(true, "language server " + config.server + " (" + config.language + ") did not load projects "
+                                "added while it ran; it is restarted with them, and later additions restart it too");
                 stop();
                 config.command = project_base_command_;
+            }
+            if (plan.fingerprint != project_fingerprint_) {
+                // Set after add_projects succeeds, so a failed addition is tried again by the next request.
+                if (!has_process() || !add_projects(control)) {
+                    stop();
+                    config.command = project_base_command_;
+                }
                 project_fingerprint_ = plan.fingerprint;
             }
         }
         if (config.managed_projects && project_fingerprint_.empty())
             fail("managed C# backend requires a project-loading context before startup");
-        if (process_.h) return;
+        if (has_process()) return;
         try {
             start_impl(control);
         } catch (const IndexWarmingFailure&) {
             throw;
         } catch (const std::exception& error) {
+            stop();
             if (control.cancelled && control.cancelled->load()) throw;
-            throw LspFailure("language server " + config.server + " failed to start: " + error.what());
+            throw ServerUnavailable("language server " + config.server + " failed to start: " + error.what());
         }
     }
 
     void start_impl(const Control& control) {
-        if (process_.h) return;
+        if (has_process()) return;
         // Managed C# already has project-aware idle unloading. Other backends release their
         // entire job after five minutes without requests; the next operation starts them again.
         // Create this thread on first use, never for a temporary observational status session.
@@ -1895,7 +2521,7 @@ public:
                         last_request_ticks_.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
                         continue;
                     }
-                    if (!process_.h) continue;
+                    if (!has_process()) continue;
                     const auto ticks = last_request_ticks_.load(std::memory_order_relaxed);
                     const auto used = Clock::time_point{Clock::duration{ticks}};
                     if (ticks && Clock::now() - used >= std::chrono::milliseconds(kServerIdleMs))
@@ -1910,28 +2536,81 @@ public:
             last_activity_ = Clock::now();
         }
         // The watch starts before the server reads the tree, so no change made meanwhile is missed.
-        if (config.indexes_workspace && !config.managed_projects) {
+        // PERF: managed C# is watched too. Unwatched, every request reread and hashed every Compile item of the loaded
+        //   projects and kept them all open in Roslyn (2,669 files, about 2 s per request on Umbraco, 2026-11-12).
+        if (config.indexes_workspace) {
             watch_ = std::make_unique<DirectoryWatch>(config.root);
             for (const auto& root : config.workspace_roots)
-                if (PathLess{}(root.wstring(), config.root.wstring()) || PathLess{}(config.root.wstring(), root.wstring()))
+                if (PathLess{}(path_text(root), path_text(config.root)) || PathLess{}(path_text(config.root), path_text(root)))
                     extra_watches_.push_back(std::make_unique<DirectoryWatch>(root));
         }
         // SAFETY (#93): state folders sit under the server's root (.shgrep\lsp-state). They are made from that root
-        // without following links or junctions, and stay pinned against replacement while the server runs, so a
-        // junction at .shgrep or below cannot send the server's writes outside the workspace.
+        // without following links or junctions. Windows denies replacement while pinned; Linux startup
+        // arguments and settings address the open directory through /proc/<parent-pid>/fd/<fd>.
+        auto startup_command = config.command;
+        auto startup_initialization = config.initialization;
+        auto startup_settings = config.settings;
+        auto child_environment = config.environment;
+        auto startup_directory = config.working_directory.empty() ? config.root : config.working_directory;
         state_pins_.clear();
         if (!config.state_directories.empty()) {
             SearchContext state_context;
             state_context.allowed_roots = {config.state_root.empty() ? config.root : config.state_root};
             for (const auto& directory : config.state_directories) {
                 try {
-                    state_pins_.push_back(pin_workspace_metadata_directory(state_context, directory));
+                    fs::path stable;
+                    state_pins_.push_back(pin_workspace_metadata_directory(state_context, directory, stable));
+#if defined(__linux__)
+                    const std::string from = directory.native(), to = stable.native();
+                    auto remap = [&](std::string& text) {
+                        size_t at = 0;
+                        while ((at = text.find(from, at)) != std::string::npos) {
+                            const size_t end = at + from.size();
+                            if ((at == 0 || text[at - 1] == '=' || text[at - 1] == ';' || text[at - 1] == ':') &&
+                                (end == text.size() || text[end] == '/' || text[end] == ';' || text[end] == ':')) {
+                                text.replace(at, from.size(), to);
+                                at += to.size();
+                            } else at = end;
+                        }
+                    };
+                    auto remap_json = [&](auto&& self, J& value) -> void {
+                        if (auto* text = std::get_if<std::string>(&value.value)) remap(*text);
+                        else if (auto* list = std::get_if<J::Array>(&value.value))
+                            for (auto& item : *list) self(self, item);
+                        else if (auto* object = std::get_if<J::Object>(&value.value))
+                            for (auto& [key, item] : *object) self(self, item);
+                    };
+                    for (auto& part : startup_command) remap(part);
+                    remap_json(remap_json, startup_initialization);
+                    remap_json(remap_json, startup_settings);
+                    for (auto& [name, value] : child_environment) {
+                        auto text = utf8(value); remap(text); value = wide(text);
+                    }
+                    auto working = startup_directory.native(); remap(working); startup_directory = fs::path(working);
+#endif
                 } catch (const std::exception& e) {
                     state_pins_.clear();
-                    fail("cannot create language server state folder " + utf8(directory.wstring()) + ": " + e.what());
+                    fail("cannot create language server state folder " + utf8(path_text(directory)) + ": " + e.what());
                 }
             }
         }
+        runtime_settings_ = std::move(startup_settings);
+#if defined(__linux__)
+        control.check();
+        std::vector<std::pair<std::string, std::string>> environment;
+        for (const auto& [name, value] : child_environment) environment.emplace_back(utf8(name), utf8(value));
+        process_ = std::make_unique<PosixProcess>(startup_command, startup_directory, environment);
+        input_.reset(process_->input.release());
+        output_.reset(process_->output.release());
+        for (int fd : {input_.h, output_.h}) {
+            const int flags = fcntl(fd, F_GETFL);
+            if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+                fail("cannot configure nonblocking language server pipes: " + std::string(std::strerror(errno)));
+        }
+        io_stopping_.store(false);
+        running_.store(true, std::memory_order_release);
+        process_started_at_ = Clock::now();
+#else
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         Handle child_input, child_output, child_error;
         HANDLE a = nullptr, b = nullptr;
@@ -1970,12 +2649,11 @@ public:
         startup.StartupInfo.hStdError = child_error.h;
         startup.lpAttributeList = attributes;
         std::wstring command;
-        for (const auto& part : config.command) {
+        for (const auto& part : startup_command) {
             if (!command.empty()) command.push_back(L' ');
             command += quoted(wide(part));
         }
         // Configuration overrides inherited values, but cannot override the mandatory offline policy.
-        auto child_environment = config.environment;
         for (const auto& [name, value] : offline_environment()) {
             std::erase_if(child_environment, [&](const auto& item) {
                 return CompareStringOrdinal(item.first.data(), static_cast<int>(item.first.size()), name.data(),
@@ -2012,18 +2690,20 @@ public:
         const BOOL created = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
             CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             environment.empty() ? nullptr : environment.data(),
-            (config.working_directory.empty() ? config.root : config.working_directory).c_str(), &startup.StartupInfo, &process);
+            startup_directory.c_str(), &startup.StartupInfo, &process);
         const DWORD error = GetLastError();
         DeleteProcThreadAttributeList(attributes);
         if (!created) fail("cannot start LSP command (Windows error " + std::to_string(error) + ")");
         process_.reset(process.hProcess);
         Handle thread(process.hThread);
+        running_.store(true, std::memory_order_release);
         if (!AssignProcessToJobObject(job_.h, process_.h)) {
             TerminateProcess(process_.h, 1); fail("cannot assign language server to its process job");
         }
         if (ResumeThread(thread.h) == static_cast<DWORD>(-1)) fail("cannot resume language server");
         process_started_at_ = Clock::now();
         child_input.reset(); child_output.reset(); child_error.reset();
+#endif
         {
             std::lock_guard lock(writer_mutex_);
             writer_stopping_ = false; write_done_ = true; write_ok_ = true; outgoing_.clear();
@@ -2033,13 +2713,19 @@ public:
         J::Array workspace_folders;
         if (!config.workspace_roots.empty()) {
             for (const auto& root : config.workspace_roots)
-                workspace_folders.emplace_back(J::Object{{"uri", uri(root)}, {"name", utf8(root.filename().wstring())}});
-        } else workspace_folders.emplace_back(J::Object{{"uri", uri(config.root)}, {"name", utf8(config.root.filename().wstring())}});
+                workspace_folders.emplace_back(J::Object{{"uri", uri(root)}, {"name", utf8(path_text(root.filename()))}});
+        } else workspace_folders.emplace_back(J::Object{{"uri", uri(config.root)}, {"name", utf8(path_text(config.root.filename()))}});
         J initialize = request("initialize", J::Object{
-            {"processId", static_cast<int64_t>(GetCurrentProcessId())}, {"rootUri", uri(config.root)}, {"locale", "en"},
+            {"processId", static_cast<int64_t>(
+#if defined(__linux__)
+                getpid()
+#else
+                GetCurrentProcessId()
+#endif
+            )}, {"rootUri", uri(config.root)}, {"locale", "en"},
             {"clientInfo", J::Object{{"name", "shgrep"}, {"version", "0.3.0"}}},
             {"workspaceFolders", std::move(workspace_folders)},
-            {"initializationOptions", config.initialization},
+            {"initializationOptions", startup_initialization},
             {"capabilities", J::Object{
                 {"general", J::Object{{"positionEncodings", J::Array{"utf-16"}}}},
                 {"workspace", J::Object{{"configuration", true}, {"workspaceFolders", true}, {"applyEdit", false},
@@ -2074,10 +2760,14 @@ public:
         if (sync_kind_ != 1 && sync_kind_ != 2) fail("language server does not support live document synchronization");
         notify("initialized", J::Object{}, control);
         initialized_at_ = Clock::now();
-        notify("workspace/didChangeConfiguration", J::Object{{"settings", config.settings}}, control);
+        notify("workspace/didChangeConfiguration", J::Object{{"settings", runtime_settings_}}, control);
         if (config.managed_projects && project_pool_) {
             J::Array projects;
-            for (const auto& path : project_pool_->requested()) projects.emplace_back(uri(path));
+            loaded_projects_.clear();
+            for (const auto& path : project_pool_->requested()) {
+                projects.emplace_back(uri(path));
+                loaded_projects_[project_key(path)] = project_pool_->revision(path);
+            }
             if (projects.empty()) {
                 std::lock_guard lock(messages_mutex_);
                 roslyn_projects_ready_ = true;
@@ -2133,7 +2823,7 @@ public:
             {
                 std::unique_lock lock(messages_mutex_);
                 if (status_seen_ && quiescent_) return;
-                if (!reader_error_.empty()) fail(reader_error_);
+                if (!reader_error_.empty()) throw ServerUnavailable(config.server + ": " + reader_error_);
                 if (Clock::now() >= give_up) return;
                 messages_ready_.wait_for(lock, std::chrono::milliseconds(50));
             }
@@ -2162,7 +2852,7 @@ public:
                 const std::string kind = str(*pattern, "matches");
                 if ((kind == "file" && directory) || (kind == "folder" && !directory)) continue;
                 const J* settings = pattern->get("options");
-                if (file_glob(wide(str(*pattern, "glob")), path.wstring(), settings && flag(*settings, "ignoreCase"))) return true;
+                if (file_glob(wide(str(*pattern, "glob")), path_text(path), settings && flag(*settings, "ignoreCase"))) return true;
             }
         }
         return false;
@@ -2173,19 +2863,13 @@ public:
     }
     bool project_partial() const { return config.managed_projects && project_partial_; }
     bool project_syntax_only() const { return config.managed_projects && project_syntax_only_; }
+    // The server process runs (started and not stopped since). Readable without the session mutex.
+    bool running() const { return running_.load(std::memory_order_acquire); }
     const ProjectLoad* managed_project_load_locked(const fs::path& path) const {
-        const auto key = [](const fs::path& value) {
-            std::wstring text = value.lexically_normal().wstring();
-            if (text.starts_with(L"\\\\?\\UNC\\")) text = L"\\\\" + text.substr(8);
-            else if (text.starts_with(L"\\\\?\\")) text.erase(0, 4);
-            std::replace(text.begin(), text.end(), L'/', L'\\');
-            return text;
-        };
-        const auto wanted = key(path);
+        const auto wanted = project_key(path);
         for (const auto& [file, state] : project_loads_) {
-            const auto candidate = key(fs::path(file));
-            if (CompareStringOrdinal(wanted.data(), static_cast<int>(wanted.size()),
-                candidate.data(), static_cast<int>(candidate.size()), TRUE) == CSTR_EQUAL) return &state;
+            const auto candidate = project_key(native_path(file));
+            if (!PathLess{}(wanted, candidate) && !PathLess{}(candidate, wanted)) return &state;
         }
         return nullptr;
     }
@@ -2199,10 +2883,12 @@ public:
         for (auto& row : rows) {
             if (str(row, "state") != "requested") continue;
             auto& object = std::get<J::Object>(row.value);
-            if (!process_.h) object["state"] = "unloaded";
-            else if (const auto* load = managed_project_load_locked(fs::path(wide(str(row, "path"))))) {
+            if (!has_process()) object["state"] = "unloaded";
+            else if (const auto* load = managed_project_load_locked(native_path(str(row, "path")))) {
                 object["state"] = load->state;
                 if (!load->message.empty()) object["message"] = load->message;
+            } else if (added_projects_.contains(project_key(native_path(str(row, "path"))))) {
+                object["state"] = "loading";
             } else if (roslyn_projects_ready_) {
                 object["state"] = "initialization_complete";
             }
@@ -2211,8 +2897,33 @@ public:
     }
     J status(bool full = false) {
         J::Object result{{"language_id", config.language}, {"server", config.server},
-                         {"root", utf8(config.root.wstring())},
+                         {"root", utf8(path_text(config.root))},
                          {"open_documents", static_cast<int64_t>(documents_.size())}};
+#if defined(__linux__)
+        const auto pid = process_ ? process_->pid() : -1;
+        const bool alive = process_ && !process_->poll();
+        result["uptime_seconds"] = process_started_at_ == Clock::time_point{} || !alive ? J(nullptr) :
+            J(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - process_started_at_).count()));
+        if (pid > 0) result["process_id"] = static_cast<int64_t>(pid);
+        if (alive) {
+            J::Object memory;
+            std::ifstream input("/proc/" + std::to_string(pid) + "/status");
+            std::string line;
+            while (std::getline(input, line)) {
+                const char* field = line.starts_with("VmRSS:") ? "working_set_bytes" :
+                    line.starts_with("VmHWM:") ? "peak_working_set_bytes" : nullptr;
+                if (!field) continue;
+                char* end = nullptr;
+                errno = 0;
+                const auto kib = std::strtoull(line.c_str() + line.find(':') + 1, &end, 10);
+                if (!errno && end && std::string_view(end).find("kB") != std::string_view::npos &&
+                    kib <= std::numeric_limits<uint64_t>::max() / 1024)
+                    memory[field] = static_cast<uint64_t>(kib * 1024);
+            }
+            if (memory.empty()) memory["error"] = "cannot read process memory";
+            result["memory"] = std::move(memory);
+        }
+#else
         result["uptime_seconds"] = process_started_at_ == Clock::time_point{} || !process_.h ||
             WaitForSingleObject(process_.h, 0) != WAIT_TIMEOUT ? J(nullptr) :
             J(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - process_started_at_).count()));
@@ -2234,6 +2945,7 @@ public:
                 result["job_peak_memory_bytes"] = static_cast<uint64_t>(limits.PeakJobMemoryUsed);
             }
         }
+#endif
         J::Array language_ids{config.language};
         std::set<std::string> seen{config.language};
         for (const auto& [extension, language] : config.extension_languages) {
@@ -2273,6 +2985,9 @@ public:
             if (state == "failed") result["failure_reason"] = reader_error_.empty() ? busy : reader_error_;
             if (state == "stuck")
                 result["stuck_reason"] = "no server activity for 180 seconds while waiting for readiness";
+            // CONTRACT: what the server is asked to do with the workspace, so a slow or absent index shows up as a choice
+            //   ("none" answers from the translation unit a request names) and not as a stall.
+            result["index"] = config.indexes_workspace ? "workspace" : config.on_demand ? "none" : "off";
             if (config.indexes_workspace)
                 result["indexing"] = (state == "not_started" || state == "stuck") ?
                     display_busy : (busy.empty() ? std::string("complete") : busy);
@@ -2294,7 +3009,7 @@ public:
             result["project_idle_ms"] = config.project_idle_ms;
             result["project_budget"] = static_cast<uint64_t>(config.project_budget);
             J::Array roots;
-            for (const auto& root : config.workspace_roots) roots.emplace_back(utf8(root.wstring()));
+            for (const auto& root : config.workspace_roots) roots.emplace_back(utf8(path_text(root)));
             result["workspace_roots"] = std::move(roots);
         }
         result["idle_timeout_ms"] = config.managed_projects ? config.project_idle_ms : kServerIdleMs;
@@ -2304,11 +3019,11 @@ public:
                 ? "disabled by server settings and enforced offline environment; binary audit unverified"
                 : "offline environment only; check this server's own settings"},
             {"firewall", config.command.empty() ? std::string("unknown")
-                                                : firewall_record(fs::path(wide(config.command.front())))}};
+                                                : firewall_record(native_path(config.command.front()))}};
         return result;
     }
     int64_t document_version(const SourceText& source) const {
-        const auto it = documents_.find(source.path.wstring());
+        const auto it = documents_.find(path_text(source.path));
         if (it == documents_.end()) fail("workspace edit targets a file that was not synchronized before the request");
         return it->second.version;
     }
@@ -2335,7 +3050,7 @@ public:
                         return J::Object{{"items", *found->second.params.get("diagnostics")},
                             {"version_verified", version != nullptr}, {"transport", "publish"}};
                 }
-                if (!reader_error_.empty()) fail(reader_error_);
+                if (!reader_error_.empty()) throw ServerUnavailable(config.server + ": " + reader_error_);
                 messages_ready_.wait_for(lock, std::chrono::milliseconds(10));
             }
             service_pending(control);
@@ -2351,7 +3066,7 @@ public:
     }
     int sync_one(const SourceText& source, const Control& control) {
         const std::string id = uri(source.path);
-        const std::wstring key = source.path.wstring();
+        const std::wstring key = path_text(source.path);
         auto found = documents_.find(key);
         if (found == documents_.end()) {
             {
@@ -2385,18 +3100,20 @@ public:
         if (config.indexes_workspace && watches_ok()) { synchronize_changed(primary, context, control, save); return; }
         std::vector<std::string> paths;
         if (config.managed_projects && project_pool_) paths = project_pool_->sources();
-        else {
+        // On demand: only the file the request names is opened. Cross-file answers are then reported as translation-unit
+        //   local by the reply, instead of the server reading the whole workspace before it answers one question.
+        else if (!config.on_demand) {
             std::vector<fs::path> roots = config.workspace_roots;
             if (roots.empty()) roots.push_back(config.root);
             for (const auto& root : roots) {
-                auto listed = source_paths(context, utf8(root.wstring()), config.extensions, control.deadline, control.cancelled);
+                auto listed = source_paths(context, utf8(path_text(root)), config.extensions, control.deadline, control.cancelled);
                 paths.insert(paths.end(), listed.begin(), listed.end());
             }
         }
         paths.erase(std::remove_if(paths.begin(), paths.end(), [&](const auto& path) {
-            return path_excluded(config, fs::path(wide(path)));
+            return path_excluded(config, native_path(path));
         }), paths.end());
-        if (primary) paths.push_back(utf8(primary->path.wstring()));
+        if (primary) paths.push_back(utf8(path_text(primary->path)));
         std::set<std::wstring, PathLess> seen;
         J::Array changes;
         for (const auto& path : paths) {
@@ -2415,7 +3132,7 @@ public:
                 throw;
             }
             const std::string id = uri(source.path);
-            if (!seen.insert(source.path.wstring()).second) continue;
+            if (!seen.insert(path_text(source.path)).second) continue;
             const int type = sync_one(source, control);
             if (type) {
                 changes.push_back(J::Object{{"uri", id}, {"type", type}});
@@ -2426,8 +3143,8 @@ public:
         }
         for (auto it = documents_.begin(); it != documents_.end();) {
             if (seen.contains(it->first)) { ++it; continue; }
-            if (path_excluded(config, fs::path(it->first)) ||
-                (config.managed_projects && project_pool_ && !project_pool_->contains_source(fs::path(it->first)))) {
+            if (path_excluded(config, native_path(it->first)) ||
+                (config.managed_projects && project_pool_ && !project_pool_->contains_source(native_path(it->first)))) {
                 notify("textDocument/didClose", J::Object{{"textDocument", J::Object{{"uri", it->second.uri}}}}, control);
                 { std::lock_guard lock(messages_mutex_); forget_diagnostics(diagnostic_key(it->first), true); }
                 it = documents_.erase(it);
@@ -2458,7 +3175,7 @@ public:
         }
         if (!changes.empty()) notify("workspace/didChangeWatchedFiles", J::Object{{"changes", std::move(changes)}}, control);
     }
-    bool is_open(const SourceText& source) const { return documents_.contains(source.path.wstring()); }
+    bool is_open(const SourceText& source) const { return documents_.contains(path_text(source.path)); }
     // indexes_workspace: keeps the server's answers current without opening the workspace. Files Windows reported as
     // changed are opened and stay open; open documents are rechecked; the server reads everything else from disk.
     void synchronize_changed(const SourceText* primary, const SearchContext& context, const Control& control, bool save) {
@@ -2531,7 +3248,7 @@ public:
             control.check();
             const std::string extension = language_extension(path);
             if (std::find(config.extensions.begin(), config.extensions.end(), extension) == config.extensions.end()) continue;
-            const std::wstring key = path.lexically_normal().wstring();
+            const std::wstring key = path_text(path.lexically_normal());
             if (!seen.insert(key).second) continue;
             if (!documents_.contains(key) && (path_excluded(config, path) || walk_skips(root_of(path), path))) continue;
             bool removed = false;
@@ -2543,7 +3260,7 @@ public:
                 if (removed) events.push_back(J::Object{{"uri", uri(path)}, {"type", 3}});
                 continue;
             }
-            pinned_.insert(source->path.wstring());
+            pinned_.insert(path_text(source->path));
             publish(*source, sync_one(*source, control));
             events.push_back(J::Object{{"uri", uri(source->path)}, {"type", 2}});
         }
@@ -2558,16 +3275,16 @@ public:
             if (!current) {
                 close_document(key, control);
                 pinned_.erase(key);
-                if (removed) events.push_back(J::Object{{"uri", uri(fs::path(key))}, {"type", 3}});
+                if (removed) events.push_back(J::Object{{"uri", uri(native_path(key))}, {"type", 3}});
                 continue;
             }
             const int type = sync_one(*current, control);
-            if (type) { pinned_.insert(current->path.wstring()); publish(*current, type); }
+            if (type) { pinned_.insert(path_text(current->path)); publish(*current, type); }
         }
         if (primary) {
-            if (save) pinned_.insert(primary->path.wstring());
+            if (save) pinned_.insert(path_text(primary->path));
             publish(*primary, sync_one(*primary, control));
-            touch(primary->path.wstring());
+            touch(path_text(primary->path));
         }
         evict(control);
         if (!events.empty()) notify("workspace/didChangeWatchedFiles", J::Object{{"changes", std::move(events)}}, control);
@@ -2579,10 +3296,17 @@ public:
         { std::lock_guard lock(messages_mutex_); forget_diagnostics(diagnostic_key(it->first), true); }
         documents_.erase(it);
     }
-    // Opens (or updates) a file a request reads; in indexes_workspace sessions it is closed again by evict().
-    void use(const SourceText& source, const Control& control) {
-        sync_one(source, control);
-        if (config.indexes_workspace) { touch(source.path.wstring()); evict(control); }
+    // Opens (or updates) a file a request reads; a session that does not need older files open closes them again by
+    //   evict(): every server that reads the workspace from disk, and the on-demand session that answers from the file a
+    //   request names. A server whose model is exactly its open files keeps them all.
+    int use(const SourceText& source, const Control& control) {
+        const int change = sync_one(source, control);
+        if (config.indexes_workspace || config.on_demand) { touch(path_text(source.path)); evict(control); }
+        return change;
+    }
+    void use_saved(const SourceText& source, const Control& control) {
+        const int change = config.indexes_workspace ? pin(source, control) : sync_one(source, control);
+        if (change) saved(source, control);
     }
     // COMPAT: tsserver builds a project from tsconfig.json or jsconfig.json; without either, a script belongs to an
     //   inferred project of the files that are open, so references, implementations and renames miss every other
@@ -2592,7 +3316,13 @@ public:
         // false: more than kLooseScripts scripts were found, so the inferred project misses the rest; callers mark
         // reads partial and refuse writes that need every reference (F10).
         if (config.language != "javascript") return true;
-        const auto exists = [](const fs::path& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+        const auto exists = [](const fs::path& path) {
+#if defined(__linux__)
+            return metadata_exists(path);
+#else
+            return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+#endif
+        };
         fs::path package_root;
         for (fs::path parent = source.path.parent_path();; parent = parent.parent_path()) {
             if (exists(parent / L"tsconfig.json") || exists(parent / L"jsconfig.json")) return true;  // tsserver loads it
@@ -2603,10 +3333,10 @@ public:
         static const std::set<std::string> skipped{"node_modules", "dist", "build", "out", "coverage", ".next", ".nuxt", ".output"};
         // source_paths walks a configured root; the filter enters only the package folder and skips dependency and
         // build-output folders inside it, so the rest of the root is never listed.
-        const std::string package = lower(utf8(package_root.lexically_relative(source.root).generic_wstring()));
+        const std::string package = path_case(utf8(generic_path_text(package_root.lexically_relative(source.root))));
         const bool whole_root = package.empty() || package == ".";
         const auto inside_package = [&](const std::string& relative, bool folder) {
-            const std::string child = lower(relative);
+            const std::string child = path_case(relative);
             if (!whole_root) {
                 const bool ancestor = folder && (package == child || package.starts_with(child + "/"));
                 if (!ancestor && !child.starts_with(package + "/")) return false;
@@ -2616,7 +3346,7 @@ public:
             return !folder || !skipped.contains(slash == std::string::npos ? child : child.substr(slash + 1));
         };
         size_t opened = 0;
-        for (const auto& path : source_paths(context, utf8(source.root.wstring()), config.extensions, control.deadline,
+        for (const auto& path : source_paths(context, utf8(path_text(source.root)), config.extensions, control.deadline,
                                              control.cancelled, inside_package)) {
             control.check();
             if (++opened > kLooseScripts) return false;
@@ -2629,15 +3359,14 @@ public:
     }
     static constexpr size_t kLooseScripts = 1000;
     // A file shgrep just wrote: the server must see these bytes now, not when the watcher reports them.
-    void pin(const SourceText& source, const Control& control) {
-        if (pinned_.size() >= kPinnedDocuments && !pinned_.contains(source.path.wstring())) {
+    int pin(const SourceText& source, const Control& control) {
+        if (pinned_.size() >= kPinnedDocuments && !pinned_.contains(path_text(source.path))) {
             // The next synchronize restarts the server, which then reads these bytes from disk.
-            use(source, control);
-            return;
+            return use(source, control);
         }
-        pinned_.insert(source.path.wstring());
-        std::erase_if(recent_, [&](const std::wstring& item) { return !PathLess{}(item, source.path.wstring()) && !PathLess{}(source.path.wstring(), item); });
-        sync_one(source, control);
+        pinned_.insert(path_text(source.path));
+        std::erase_if(recent_, [&](const std::wstring& item) { return !PathLess{}(item, path_text(source.path)) && !PathLess{}(path_text(source.path), item); });
+        return sync_one(source, control);
     }
     void touch(const std::wstring& key) {
         if (pinned_.contains(key)) return;
@@ -2667,7 +3396,7 @@ public:
     bool index_ready_locked(const SourceText* source = nullptr) const {
         if (!reader_error_.empty() || !roslyn_project_error_.empty() || initialized_at_ == Clock::time_point{}) return false;
         if (!config.indexes_workspace) return true;
-        if (config.managed_projects && project_pool_ && !roslyn_projects_ready_) return false;
+        if (config.managed_projects && project_pool_ && (!roslyn_projects_ready_ || added_projects_due_locked())) return false;
         if (project_loading_locked(source)) return false;
         if (announces_status_) return status_seen_ && quiescent_;
         if (indexing_progress_locked()) return false;
@@ -2698,10 +3427,10 @@ public:
             size_t loaded = 0;
             for (const auto& path : project_pool_->requested()) {
                 const auto* load = managed_project_load_locked(path);
-                if (load && load->state == "failed") return "project failed to load: " + utf8(path.wstring());
+                if (load && load->state == "failed") return "project failed to load: " + utf8(path_text(path));
                 if (load && load->state == "loaded") ++loaded;
             }
-            if (!roslyn_projects_ready_)
+            if (!roslyn_projects_ready_ || added_projects_due_locked())
                 return "loading projects " + std::to_string(loaded) + " of " + std::to_string(project_pool_->requested().size());
         }
         if (project_loading_locked(source)) return "loading a project";
@@ -2766,10 +3495,10 @@ public:
                       "initializing within timeout_ms; no semantic result was returned. Retry shortly or pass a larger timeout_ms";
         } else {
             message = "index_warming: language server " + config.server + " (" + config.language + ", root " +
-                      utf8(config.root.wstring()) + ") is ";
+                      utf8(path_text(config.root)) + ") is ";
             message += state == "indexing" ? "still indexing the workspace" : "starting";
             if (!busy.empty()) message += " (" + busy + ")";
-            if (source) message += " while answering for " + utf8(source->path.wstring());
+            if (source) message += " while answering for " + utf8(path_text(source->path));
             message += "; no semantic result was returned. Retry shortly or pass a larger timeout_ms";
         }
         // The log keeps which server held the request, phase and readiness, even when the caller only sees a retry.
@@ -2786,21 +3515,28 @@ public:
         return warming_failure_locked(initialized_at_ == Clock::time_point{} ? "startup" : "workspace_index", source, false);
     }
     // CONTRACT: cross-file answers come from the server's index, so they wait until it covers the whole workspace.
-    void wait_indexed(const Control& control, const SourceText* source = nullptr) {
+    void wait_indexed(const Control& control, const SourceText* source = nullptr,
+                      std::chrono::milliseconds budget = std::chrono::seconds(15)) {
         if (!config.indexes_workspace) {
             std::lock_guard lock(messages_mutex_);
-            if (!reader_error_.empty()) fail(reader_error_);
+            if (!reader_error_.empty()) throw ServerUnavailable(config.server + ": " + reader_error_);
             if (initialized_at_ != Clock::time_point{}) ready_ = ever_ready_ = true;
             return;
         }
-        const auto give_up = control.deadline - std::chrono::seconds(2);
+        // A cold index takes minutes, so waiting out the whole request budget only guarantees the client kills the
+        // call first: 178 s of polling behind a 150 s client timeout (measured 2026-11-22, a REPL search that never
+        // returned). Wait a short fixed window instead, then answer with the warming failure, which names the retry.
+        // The default suits an ordinary cross-file read. A flow walk that has to cross translation units asks for
+        // more (trace_flow passes index_wait_ms), and the cap keeps a caller from parking on its whole budget.
+        const auto warmup_wait = std::min<std::chrono::milliseconds>(budget, std::chrono::seconds(180));
+        const auto give_up = std::min(control.deadline - std::chrono::seconds(2), Clock::now() + warmup_wait);
         auto next_progress_log = Clock::now() + std::chrono::seconds(2);
         bool logged_wait = false;
         try {
             for (;;) {
                 {
                     std::unique_lock lock(messages_mutex_);
-                    if (!reader_error_.empty()) fail(reader_error_);
+                    if (!reader_error_.empty()) throw ServerUnavailable(config.server + ": " + reader_error_);
                     if (!roslyn_project_error_.empty())
                         throw SymbolLookupFailure("C# project failed to load",
                             J::Object{{"code", "project_loading"}, {"reason", "project_load_failed"},
@@ -2809,9 +3545,9 @@ public:
                         for (const auto& path : project_pool_->requested()) {
                             const auto* load = managed_project_load_locked(path);
                             if (load && load->state == "failed")
-                                throw SymbolLookupFailure("C# project failed to load: " + utf8(path.wstring()),
+                                throw SymbolLookupFailure("C# project failed to load: " + utf8(path_text(path)),
                                     J::Object{{"code", "project_loading"}, {"reason", "project_load_failed"},
-                                        {"project", utf8(path.wstring())}, {"message", load->message}});
+                                        {"project", utf8(path_text(path))}, {"message", load->message}});
                         }
                     }
                     const std::string busy = indexing_locked(source);
@@ -2820,7 +3556,7 @@ public:
                         if (logged_wait) {
                             lock.unlock();
                             index_log(false, "language server " + config.server + " (" + config.language +
-                                ", root " + utf8(config.root.wstring()) + ") is ready");
+                                ", root " + utf8(path_text(config.root)) + ") is ready");
                         }
                         return;
                     }
@@ -2830,7 +3566,7 @@ public:
                         logged_wait = true;
                         lock.unlock();
                         index_log(false, "waiting for language server " + config.server + " (" + config.language +
-                            ", root " + utf8(config.root.wstring()) + "): " + busy);
+                            ", root " + utf8(path_text(config.root)) + "): " + busy);
                         lock.lock();
                     }
                     messages_ready_.wait_for(lock, std::chrono::milliseconds(50));
@@ -2845,20 +3581,21 @@ public:
         }
     }
     std::string document_uri(const SourceText& source) const {
-        const auto it = documents_.find(source.path.wstring());
+        const auto it = documents_.find(path_text(source.path));
         if (it == documents_.end()) fail("file has not been synchronized with the language server");
         return it->second.uri;
     }
     bool has_document(const SourceText& source) const {
-        const auto it = documents_.find(source.path.wstring());
+        const auto it = documents_.find(path_text(source.path));
         return it != documents_.end() && it->second.hash == source.sha256;
     }
     void assert_current(const SourceText& source) const {
         if (!has_document(source)) fail("source changed during LSP navigation; retry the request");
     }
 private:
-    // Handles that keep the server's state folders from being replaced while it runs (start_impl).
+    // Own the state directories used by startup paths; Linux uses stable descriptor paths.
     std::vector<std::shared_ptr<void>> state_pins_;
+    J runtime_settings_;
     // Last, so it is joined before any state it observes is destroyed.
     std::jthread project_reaper_;
 };
@@ -2884,6 +3621,39 @@ std::shared_ptr<Session> existing_session_for(const Config& config) {
     const auto it = registry.find(config.key);
     return it == registry.end() ? nullptr : it->second;
 }
+// Phase 1: launch and index every configured server for these roots on a background thread, so the first semantic
+// request finds a warm session instead of paying the launch and the index kick. Failures are swallowed here: a server
+// that cannot start still reports on use, exactly as before. Bounded by `budget`, so a server that never becomes
+// ready cannot leak a thread forever.
+void prewarm_background(const SearchContext& context, std::chrono::milliseconds budget) {
+    if (context.allowed_roots.empty()) return;
+    const auto give_up = Clock::now() + budget;
+    std::thread([roots = context.allowed_roots, context, give_up] {
+        const std::shared_ptr<std::atomic_bool> none;
+        for (const auto& root : roots) {
+            if (Clock::now() >= give_up) return;
+            std::vector<Config> found;
+            try { found = configs(root, context, none, true); }
+            catch (const std::exception&) { continue; }
+            for (const auto& config : found) {
+                if (Clock::now() >= give_up) return;
+                try {
+                    auto session = session_for(config);
+                    // The same lock a request takes: start once, and a request either waits for this start or reuses
+                    // the warm session it produced.
+                    std::unique_lock<std::timed_mutex> lock(session->mutex, std::defer_lock);
+                    while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
+                        if (Clock::now() >= give_up) return;
+                    }
+                    const Control control{give_up, none};
+                    session->start(control, &context, nullptr, false, false, false, /*background=*/true);
+                } catch (const std::exception&) {
+                    // A server that cannot start is reported by the request that needs it.
+                }
+            }
+        }
+    }).detach();
+}
 std::vector<std::shared_ptr<Session>> existing_sessions_for(const Config& config) {
     if (config.workspace_roots.empty()) {
         if (auto session = existing_session_for(config)) return {std::move(session)};
@@ -2904,10 +3674,10 @@ bool worth_starting(const Config& config, const SearchContext& context, const Co
     if (!existing_sessions_for(config).empty()) return true;
     if (!config.workspace_roots.empty()) {
         for (const auto& root : config.workspace_roots)
-            if (!source_paths(context, utf8(root.wstring()), config.extensions, control.deadline, control.cancelled).empty()) return true;
+            if (!source_paths(context, utf8(path_text(root)), config.extensions, control.deadline, control.cancelled).empty()) return true;
         return false;
     }
-    return !source_paths(context, utf8(config.root.wstring()), config.extensions, control.deadline, control.cancelled).empty();
+    return !source_paths(context, utf8(path_text(config.root)), config.extensions, control.deadline, control.cancelled).empty();
 }
 
 struct Symbol {
@@ -2934,10 +3704,13 @@ public:
     // Full outlines (every symbol with ranges) are large; names are small. The name layer decides which files a
     // folder search must read and keeps every file; the outline layer keeps the most recently used outlines up to
     // kMaxSymbols symbols, so a walk over a folder larger than that cannot evict what the next walk needs to skip.
+    // An empty file still occupies one entry in each layer.
     static constexpr size_t kMaxSymbols = 1'000'000;
     static constexpr size_t kMaxNames = 4'000'000;
-    std::optional<std::vector<Symbol>> find(const std::string& key, const std::string& sha256) {
-        std::lock_guard lock(mutex_);
+    std::optional<std::vector<Symbol>> find(const std::string& key, const std::string& sha256, bool wait = true) {
+        std::unique_lock lock(mutex_, std::defer_lock);
+        if (wait) lock.lock();
+        else if (!lock.try_lock()) return std::nullopt;
         const auto found = outlines_.find(key);
         if (found == outlines_.end() || found->second.sha256 != sha256) return std::nullopt;
         order_.splice(order_.end(), order_, found->second.position);  // most recently used last
@@ -2978,30 +3751,32 @@ public:
         std::string stamp;
         if (const auto found = names_.find(key); found != names_.end()) {
             if (found->second.sha256 == sha256) stamp = std::move(found->second.stamp);
-            name_total_ -= found->second.names.size();
+            name_total_ -= entry_cost(found->second.names.size());
             names_.erase(found);
         }
-        if (name_total_ + names.size() <= kMaxNames) {
-            name_total_ += names.size();
+        const size_t name_cost = entry_cost(names.size());
+        if (name_total_ + name_cost <= kMaxNames) {
+            name_total_ += name_cost;
             names_.emplace(key, Names{sha256, std::move(stamp), std::move(names), true});
             dirty_ = true;
         }
         // Outlines: least recently used dropped first.
         if (const auto found = outlines_.find(key); found != outlines_.end()) {
-            total_ -= found->second.symbols.size();
+            total_ -= entry_cost(found->second.symbols.size());
             order_.erase(found->second.position);
             outlines_.erase(found);
         }
-        while (total_ + symbols.size() > kMaxSymbols && !order_.empty()) {
+        const size_t outline_cost = entry_cost(symbols.size());
+        while (total_ + outline_cost > kMaxSymbols && !order_.empty()) {
             if (const auto oldest = outlines_.find(order_.front()); oldest != outlines_.end()) {
-                total_ -= oldest->second.symbols.size();
+                total_ -= entry_cost(oldest->second.symbols.size());
                 outlines_.erase(oldest);
             }
             order_.pop_front();
         }
         order_.push_back(key);
         outlines_.emplace(key, Outline{sha256, symbols, std::prev(order_.end())});
-        total_ += symbols.size();
+        total_ += outline_cost;
     }
     // Persistence of the name layer (with stamps), so a restart keeps skipping unchanged files. The file lives under
     // %LOCALAPPDATA%\shgrep, outside every workspace: a file planted in a repository cannot hide its symbols. Only
@@ -3010,6 +3785,15 @@ public:
         std::lock_guard lock(mutex_);
         path_ = path;
         if (path.empty()) return;
+#if defined(__linux__)
+        std::string bytes;
+        try {
+            const auto file_path = native_path(path);
+            auto parent = posix_fs::open_directory(file_path.parent_path());
+            auto file = posix_fs::child_file(parent.value, file_path.filename().native(), O_RDONLY);
+            bytes = posix_fs::read_all(file.value, kMaxSavedBytes);
+        } catch (const std::runtime_error&) { return; }
+#else
         HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return;
         LARGE_INTEGER size{};
@@ -3021,6 +3805,7 @@ public:
                 bytes.clear();
         }
         CloseHandle(file);
+#endif
         size_t at = 0;
         const auto take = [&](size_t count) -> std::optional<std::string_view> {
             if (bytes.size() - at < count) return std::nullopt;
@@ -3074,7 +3859,7 @@ public:
                 if (!name) return;
                 entry.names.push_back(std::move(*name));
             }
-            loaded_names += entry.names.size();
+            loaded_names += entry_cost(entry.names.size());
             if (loaded_names > kMaxNames) return;
             // The full outline of the same bytes, or kNoOutline when it was not kept.
             const auto symbols = number();
@@ -3094,8 +3879,9 @@ public:
                     outline.symbols.push_back(Symbol{std::move(*name), std::move(*name_path), *kind, *extent, *selection,
                                                      static_cast<int>(*depth), *has_body != 0});
                 }
-                if (loaded_symbols + outline.symbols.size() <= kMaxSymbols) {
-                    loaded_symbols += outline.symbols.size();
+                const size_t outline_cost = entry_cost(outline.symbols.size());
+                if (loaded_symbols + outline_cost <= kMaxSymbols) {
+                    loaded_symbols += outline_cost;
                     loaded_outlines.emplace_back(*key, std::move(outline));
                 }
             }
@@ -3165,6 +3951,31 @@ public:
             saved_ = now;
             path = path_;
         }
+#if defined(__linux__)
+        try {
+            const auto file_path = native_path(path);
+            std::error_code made;
+            fs::create_directories(file_path.parent_path(), made);
+            if (made) throw std::runtime_error("cannot create symbol cache directory: " + made.message());
+            auto parent = posix_fs::open_directory(file_path.parent_path());
+            const auto name = file_path.filename().native();
+            posix_fs::Descriptor original(openat(parent.value, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+            std::optional<posix_fs::Metadata> expected;
+            if (original.value >= 0) {
+                expected = posix_fs::metadata(original.value);
+                if (!expected->regular()) throw std::runtime_error("symbol cache is not a regular file");
+            } else if (errno != ENOENT) throw std::runtime_error("cannot open symbol cache: " + std::string(std::strerror(errno)));
+            posix_fs::StagedFile staged(parent.value);
+            posix_fs::write_all(staged.file(), bytes);
+            if (expected) posix_fs::copy_permissions(original.value, staged.file());
+            const auto result = staged.commit(name, expected ? &expected->identity : nullptr, expected ? &*expected : nullptr);
+            if (!result.recovery.empty()) index_log(true, "previous symbol cache retained as " + result.recovery);
+            if (!result.durability_error.empty()) index_log(true, "symbol cache directory flush failed: " + result.durability_error);
+        } catch (const std::exception& e) {
+            index_log(true, "symbol index names not saved to " + utf8(path) + ": " + e.what());
+            std::lock_guard lock(mutex_); dirty_ = true;
+        }
+#else
         CreateDirectoryW(path.substr(0, path.rfind(L'\\')).c_str(), nullptr);
         const std::wstring temporary = path + L".tmp";
         HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -3187,8 +3998,11 @@ public:
             std::lock_guard lock(mutex_);
             dirty_ = true;
         }
-    }
+    
+#endif
+}
 private:
+    static size_t entry_cost(size_t symbols) { return std::max<size_t>(symbols, 1); }
     // Version 2 adds each entry's full outline; a version 1 file is ignored and rewritten on the next save.
     static constexpr std::string_view kSavedMagic = "SHGSYMN2";
     static constexpr uint32_t kNoOutline = 0xFFFFFFFFu;
@@ -3216,38 +4030,56 @@ private:
 // Process lifetime on purpose: request threads can still be reading it while the server exits.
 // %LOCALAPPDATA%\shgrep\symbol-names.bin, or empty when LOCALAPPDATA is unset (the index then stays in memory).
 std::wstring symbol_names_path() {
+#if defined(__linux__)
+    const auto xdg = environment_value("XDG_CACHE_HOME"), home = environment_value("HOME");
+    if (xdg.empty() && home.empty()) return {};
+    const auto base = xdg.empty() ? fs::path(home) / ".cache" : fs::path(xdg);
+    if (!base.is_absolute()) return {};
+    return path_text(base / "shgrep" / "symbol-names-linux.bin");
+#else
+
     wchar_t base[MAX_PATH] = {};
     const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     if (!length || length >= MAX_PATH) return {};
     return std::wstring(base, length) + L"\\shgrep\\symbol-names.bin";
+
+#endif
 }
+std::atomic<SymbolIndex*> loaded_symbol_index{nullptr};
 SymbolIndex& symbol_index() {
     static auto* index = [] {
         auto* created = new SymbolIndex;
         created->load(symbol_names_path());
+        loaded_symbol_index.store(created);
         return created;
     }();
     return *index;
 }
 std::string symbol_index_key(const Config& config, const fs::path& path) {
-    return config.key + "\n" + lower(utf8(path.wstring()));
+    return config.key + "\n" + path_key(path);
 }
 // Size and last-write time from the file's metadata, without opening it; empty when unavailable, for a folder or a
 // link. Only a cache key: every read still goes through the guarded read_source_text.
 // The \\?\ spelling of an absolute path, so long paths work; separators are made native first.
 std::wstring long_path_name(fs::path path) {
-    std::wstring name = path.make_preferred().wstring();
+    std::wstring name = path_text(path.make_preferred());
     if (!name.starts_with(L"\\\\?\\"))
         name = name.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + name.substr(2) : L"\\\\?\\" + name;
     return name;
 }
 std::string file_stamp(const fs::path& path) {
+#if defined(__linux__)
+    return native_stamp(path);
+#else
+
     const std::wstring name = long_path_name(path);
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(name.c_str(), GetFileExInfoStandard, &data)) return {};
     if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return {};
     return std::to_string(data.nFileSizeHigh) + ":" + std::to_string(data.nFileSizeLow) + ":" +
            std::to_string(data.ftLastWriteTime.dwHighDateTime) + ":" + std::to_string(data.ftLastWriteTime.dwLowDateTime);
+
+#endif
 }
 // Content roles (workspace_profile.hpp layer 3) by lower-case path, with the stamp their head was read under; a
 // changed stamp reads the head again. Process memory only; cleared when it reaches kMaxEntries.
@@ -3432,17 +4264,61 @@ J symbol_lookup_details(Session& session, const SourceText& source, const std::s
     return details;
 }
 
-std::vector<Symbol> symbols(Session& session, const SourceText& source, const Control& control) {
+// Keep syntax-only rows apart from server rows: edits and semantic navigation never consume this cache.
+bool syntax_request(const std::string& operation, const J& args) {
+    return (operation == "symbols" || operation == "overview") && !flag(args, "include_info") &&
+           !flag(args, "require_unique") && !flag(args, "require_match");
+}
+bool cpp_syntax(const Config& config, const SourceText& source) {
+    return config.language == "cpp" && cpp_outline_supported(language_extension(source.path));
+}
+std::string syntax_index_key(const Config& config, const fs::path& path) {
+    return symbol_index_key(config, path) + "\n" + std::string(cpp_outline_version());
+}
+std::optional<std::vector<Symbol>> cpp_symbols(const Config& config, const SourceText& source, const Control& control) {
+    if (!cpp_syntax(config, source)) return std::nullopt;
+    const std::string key = syntax_index_key(config, source.path);
+    if (auto cached = symbol_index().find(key, source.sha256)) return cached;
+    std::string reason;
+    const auto started = Clock::now();
+    const auto raw = cpp_document_symbols(source.text, [&] { control.check(); }, &reason);
+    if (!raw) {
+        index_log(false, "C++ outline fallback: " + utf8(path_text(source.path)) + "; " + reason +
+            "; parse_extract_us=" + std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - started).count()));
+        return std::nullopt;
+    }
+    std::vector<Symbol> found;
+    flatten(*raw, "", 0, found, config.language, wide(source.text), control);
+    symbol_index().store(key, source.sha256, found);
+    return found;
+}
+
+std::vector<Symbol> symbols(Session& session, const SourceText& source, const Control& control,
+                            bool document_only = false) {
+    LatencyTrace latency("LSP document symbols");
     session.require("documentSymbolProvider");
     if (!session.has_document(source)) {
         J details = symbol_lookup_details(session, source, "file_not_loaded");
         throw SymbolLookupFailure("symbol lookup could not run because the file is not loaded in the language server",
                                   std::move(details));
     }
-    const J raw = session.request("textDocument/documentSymbol",
-        J::Object{{"textDocument", J::Object{{"uri", session.document_uri(source)}}}}, control);
-    std::vector<Symbol> result;
-    flatten(raw, "", 0, result, session.config.language, wide(source.text), control);
+    const auto fetch = [&] {
+        const J raw = session.request("textDocument/documentSymbol",
+            J::Object{{"textDocument", J::Object{{"uri", session.document_uri(source)}}}}, control);
+        latency.mark("documentSymbol round trip");
+        std::vector<Symbol> found;
+        flatten(raw, "", 0, found, session.config.language, wide(source.text), control);
+        latency.mark("decode documentSymbol ranges");
+        return found;
+    };
+    auto result = fetch();
+    // A cold server's empty answer cannot tell an empty file from an unfinished outline.
+    if (document_only && result.empty() && session.warming_timeout(&source)) {
+        session.wait_indexed(control, &source);
+        latency.mark("index wait after empty outline");
+        result = fetch();
+    }
     // An empty outline is kept only once the server's index has been ready: before that, empty can mean "not loaded".
     if (!session.config.managed_projects && (!result.empty() || session.ever_ready()))
         symbol_index().store(symbol_index_key(session.config, source.path), source.sha256, result);
@@ -3514,10 +4390,11 @@ int64_t symbol_kind_id(std::string_view hint) {
 }
 class NamePathMatcher {
     struct Component { std::string_view name, index; };
+    // Owned: matchers are copied into vectors, so the components must not borrow the caller's pattern.
+    struct Wanted { std::string name, index; };
     bool any_, anchored_, has_kind_{};
     int64_t kind_{};
-    // Views borrow the caller's immutable pattern for this request.
-    std::vector<Component> wanted_;
+    std::vector<Wanted> wanted_;
 
     static Component component(std::string_view text) {
         Component parts{text, {}};
@@ -3529,6 +4406,21 @@ class NamePathMatcher {
             while (parts.index.size() > 1 && parts.index.front() == '0') parts.index.remove_prefix(1);
         }
         return parts;
+    }
+    // Agents paste signatures ("Update(const std::vector<int>&)"); the parameter list never names a symbol, so it is
+    // dropped. operator() and "(anonymous namespace)" keep their parentheses.
+    static std::string_view without_parameters(std::string_view text) {
+        if (!text.ends_with(")")) return text;
+        size_t depth = 0;
+        for (size_t i = text.size(); i-- > 0;) {
+            if (text[i] == ')') ++depth;
+            else if (text[i] == '(' && --depth == 0) {
+                const std::string_view head = text.substr(0, i);
+                if (head.empty() || head.ends_with("/") || head.ends_with("operator")) return text;
+                return head;
+            }
+        }
+        return text;
     }
     static std::string_view generic_base_name(std::string_view name) {
         const size_t opening = name.find('<');
@@ -3558,14 +4450,28 @@ public:
                 pattern = pattern.substr(0, hash);
             }
         }
+        if (pattern.starts_with("::")) pattern.remove_prefix(2);  // global scope qualifier
+        // A declaration keyword pasted with the name ("class OrdersController") is not part of any name path.
+        for (std::string_view keyword : {"class ", "struct ", "enum ", "interface ", "record ", "function ", "def ",
+                                         "fn ", "namespace "})
+            if (pattern.starts_with(keyword)) { pattern.remove_prefix(keyword.size()); break; }
         any_ = pattern.empty();
         if (any_) return;
         while (pattern.ends_with("/")) pattern.remove_suffix(1);
-        for (size_t start = 0;;) {
-            const size_t end = pattern.find('/', start);
-            wanted_.push_back(component(pattern.substr(start, end - start)));
-            if (end == std::string_view::npos) break;
-            start = end + 1;
+        pattern = without_parameters(pattern);
+        // Agents write C++ and C# members as Class::Method (failed lookups in the 2026-11 agent runs): '::' outside
+        // template arguments separates components like '/'. Symbol paths are split the same way in matches().
+        size_t depth = 0, start = 0;
+        for (size_t i = 0; i <= pattern.size(); ++i) {
+            const bool end = i == pattern.size();
+            if (!end && pattern[i] == '<') ++depth;
+            else if (!end && pattern[i] == '>' && i && pattern[i - 1] != '-' && depth) --depth;
+            const bool scope = !end && !depth && pattern.compare(i, 2, "::") == 0;
+            if (!end && !scope && pattern[i] != '/') continue;
+            const Component part = component(pattern.substr(start, i - start));
+            wanted_.push_back({std::string(part.name), std::string(part.index)});
+            if (scope) ++i;
+            start = i + 1;
         }
     }
     bool matches(const Symbol& symbol, bool substring, bool generic_base = false) const {
@@ -3660,14 +4566,14 @@ private:
             const Component part = component(actual.substr(slash == std::string_view::npos ? 0 : slash + 1));
             if (slash == std::string_view::npos) available = false;
             else actual = actual.substr(0, slash);
-            const Component& wanted = wanted_[i - 1];
-            if (!wanted.index.empty() && wanted.index != part.index) return false;
+            const Wanted& wanted = wanted_[i - 1];
+            if (!wanted.index.empty() && std::string_view(wanted.index) != part.index) return false;
             const std::string_view candidate = generic_base && wanted.name.find('<') == std::string_view::npos
                 ? generic_base_name(part.name) : part.name;
             if (substring && i == wanted_.size()) {
-                if (part.name.find(wanted.name) == std::string_view::npos &&
-                    candidate.find(wanted.name) == std::string_view::npos) return false;
-            } else if (part.name != wanted.name && candidate != wanted.name) return false;
+                if (part.name.find(std::string_view(wanted.name)) == std::string_view::npos &&
+                    candidate.find(std::string_view(wanted.name)) == std::string_view::npos) return false;
+            } else if (part.name != std::string_view(wanted.name) && candidate != std::string_view(wanted.name)) return false;
         }
         return !anchored_ || !available;
     }
@@ -3676,8 +4582,8 @@ std::string shown_path(const SourceText& source) {
     // CONTRACT: a shown path reads back the same file. Relative paths resolve against the first root, so files of
     //   other roots are shown absolute; otherwise two roots' src/Helper.cs would look alike and follow-ups would
     //   open the first root's copy.
-    if (!source.first_root) return utf8(source.path.wstring());
-    return utf8(source.path.lexically_relative(source.root).generic_wstring());
+    if (!source.first_root) return utf8(path_text(source.path));
+    return utf8(generic_path_text(source.path.lexically_relative(source.root)));
 }
 J coordinates(Range r) {
     return J::Object{{"start_line", r.start.line + 1}, {"start_column", r.start.column + 1},
@@ -3729,6 +4635,59 @@ const Symbol& unique(Session& session, const SourceText& source,
     for (const auto& symbol : symbols) if (matcher.matches(symbol, false)) found.push_back(&symbol);
     if (found.empty())
         for (const auto& symbol : symbols) if (matcher.matches(symbol, false, true)) found.push_back(&symbol);
+    // Fallback tiers, only when nothing matched (research 03): (1) drop leading scopes the file's tree lacks
+    // ("ViewportWindow::RenderThread/run" -> RenderThread/run), (2) also split on '.', '->' and a '#' that is not a
+    // kind hint ("Type.Method", "Type#Method", "obj->method"), (3) ignore letter case. Each tier tries the whole path,
+    // then shorter suffixes down to two components; the first tier with any match decides (one match is used,
+    // several are reported as ambiguous).
+    if (found.empty() && !name.starts_with("/")) {
+        const auto split = [](const std::string& text, bool loose) {
+            std::vector<std::string> parts;
+            size_t depth = 0, start = 0;
+            for (size_t i = 0; i <= text.size(); ++i) {
+                const bool end = i == text.size();
+                size_t width = 0;
+                if (!end && depth == 0) {
+                    if (text.compare(i, 2, "::") == 0 || (loose && text.compare(i, 2, "->") == 0)) width = 2;
+                    else if (text[i] == '/' || (loose && (text[i] == '.' || text[i] == '#'))) width = 1;
+                }
+                if (!end && !width) {
+                    if (text[i] == '<') ++depth;
+                    else if (text[i] == '>' && depth) --depth;
+                    continue;
+                }
+                if (i > start) parts.push_back(text.substr(start, i - start));
+                if (end) break;
+                start = i + width;
+                i = start - 1;
+            }
+            return parts;
+        };
+        const auto try_parts = [&](const std::vector<std::string>& parts, bool fold) {
+            std::vector<Symbol> folded;
+            if (fold) {
+                folded = symbols;
+                for (auto& symbol : folded) symbol.name_path = lower(symbol.name_path);
+            }
+            const std::vector<Symbol>& pool = fold ? folded : symbols;
+            for (size_t drop = 0; drop < parts.size() && (drop == 0 || parts.size() - drop >= 2); ++drop) {
+                std::string joined;
+                for (size_t i = drop; i < parts.size(); ++i)
+                    joined += (joined.empty() ? "" : "/") + (fold ? lower(parts[i]) : parts[i]);
+                const NamePathMatcher narrower(joined);
+                for (size_t k = 0; k < pool.size(); ++k)
+                    if (narrower.matches(pool[k], false)) found.push_back(&symbols[k]);
+                if (!found.empty()) return;
+            }
+        };
+        const size_t hash = name.rfind('#');
+        const bool kind_hint = hash != std::string::npos && symbol_kind_id(std::string_view(name).substr(hash + 1)) != 0;
+        const auto strict = split(name, false);
+        try_parts(strict, false);
+        const auto loose = kind_hint ? strict : split(name, true);
+        if (found.empty() && loose != strict) try_parts(loose, false);
+        if (found.empty()) try_parts(loose, true);
+    }
     if (found.size() > 1) {
         // Never widen to a shared ancestor: edits, navigation and diagnostics need one exact target.
         constexpr size_t max_ambiguity_candidates = 20;
@@ -3813,7 +4772,7 @@ const Symbol& unique(Session& session, const SourceText& source,
             return previous.back();
         };
         const auto wanted = components(name);
-        struct Candidate { size_t score; const Symbol* symbol; };
+        struct Candidate { bool same_leaf; size_t score; const Symbol* symbol; };
         std::vector<Candidate> candidates;
         candidates.reserve(symbols.size());
         for (const auto& symbol : symbols) {
@@ -3826,9 +4785,13 @@ const Symbol& unique(Session& session, const SourceText& source,
                 score += (wanted.size() - actual.size()) * (max_component_bytes);
             if (name.starts_with("/") && actual.size() > wanted.size())
                 score += (actual.size() - wanted.size()) * (max_component_bytes);
-            candidates.push_back({score, &symbol});
+            // A wrong owner can have a large distance even when the method
+            // name is exact. Show that method before similar names.
+            const bool same_leaf = compared != 0 && wanted.back() == actual.back();
+            candidates.push_back({same_leaf, score, &symbol});
         }
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) {
+            if (left.same_leaf != right.same_leaf) return left.same_leaf;
             if (left.score != right.score) return left.score < right.score;
             return left.symbol->name_path < right.symbol->name_path;
         });
@@ -3846,7 +4809,8 @@ const Symbol& unique(Session& session, const SourceText& source,
                        std::to_string(candidates[i].symbol->selection.start.line + 1) + ")";
         J details = symbol_lookup_details(session, source, "no_match", name);
         std::get<J::Object>(details.value).emplace("candidates", std::move(suggestions));
-        throw SymbolLookupFailure("no symbol matches " + name + (nearest.empty() ? std::string() : ". Nearest:" + nearest),
+        throw SymbolLookupFailure("no symbol matches " + name + (nearest.empty() ? std::string() :
+                                  ". Nearest:" + nearest + "\nVerify the intended symbol, then use its exact name_path."),
                                   std::move(details));
     }
     return *found.front();
@@ -3900,33 +4864,51 @@ std::string diagnostic_severity(const J& diagnostic) {
 J query_file(const std::string& operation, const J& args, const SourceText& original,
              const Config& config, const SearchContext& context, const Control& control,
              std::set<std::string>& synchronized, bool workspace_query = false,
-             const std::vector<Symbol>* cached = nullptr) {
+             const std::vector<Symbol>* cached = nullptr, bool allow_syntax = true) {
+    const bool syntax = allow_syntax && syntax_request(operation, args) && cpp_syntax(config, original);
+    if (!cached && syntax) {
+        if (auto found = cpp_symbols(config, original, control))
+            return query_file(operation, args, original, config, context, control, synchronized, workspace_query, &*found);
+        // Unsupported/error syntax needs real compile flags, prepared only when the server is actually needed.
+        const auto prepared = configuration(original, context, control.cancelled);
+        if (!prepared) server_fail(missing_server_message(original));
+        if (auto server_rows = symbol_index().find(symbol_index_key(*prepared, original.path), original.sha256))
+            return query_file(operation, args, original, *prepared, context, control, synchronized, workspace_query, &*server_rows, false);
+        return query_file(operation, args, original, *prepared, context, control, synchronized, workspace_query, nullptr, false);
+    }
     // cached: this file's outline from the symbol index, for the bytes in `original` (symbols/overview only). The
     //   answer is built from it alone: the server is not started, locked, synchronized or waited for.
     if (cached && operation != "symbols" && operation != "overview") cached = nullptr;
+    const bool trace_outline = !cached && (operation == "symbols" || operation == "overview");
+    LatencyTrace latency(trace_outline ? "LSP outline" : "");
     auto session = session_for(config);
     std::unique_lock<std::timed_mutex> lock(session->mutex, std::defer_lock);
     if (!cached) while (!lock.try_lock_for(std::chrono::milliseconds(10))) control.check();
+    latency.mark("get session and lock");
     bool reusable = false;
     try {
         const bool reverse = operation == "references" || operation == "implementation";
+        const bool document_outline = config.bundled && !config.managed_projects &&
+                                      (operation == "symbols" || operation == "overview");
         bool first_for_server = false, loose_scripts_cut = false;
         if (!cached) {
             if (workspace_query && synchronized.contains(config.key)) session->start(control);
             else session->start(control, &context, &original, reverse, workspace_query);
+            latency.mark("start language server or load project");
             if (session->project_syntax_only() && operation != "symbols" && operation != "overview" &&
                 operation != "status" && operation != "restart")
                 throw SymbolLookupFailure("the file's project is unavailable; only a partial syntax outline is available",
                     J::Object{{"code", "project_loading"}, {"reason", "project_not_loaded"}, {"project_loading", session->managed_project_status()}});
             first_for_server = synchronized.insert(config.key).second;
-            if (first_for_server) session->synchronize(&original, context, control);
+            if (first_for_server && !document_outline) session->synchronize(&original, context, control);
             else session->use(original, control);
             if (reverse || operation == "definition" || operation == "declaration" || operation == "type_definition")
                 loose_scripts_cut = !session->open_loose_scripts(original, context, control);
             session->service_pending(control);
         }
-        const SourceText source = cached ? original : read_source_text(context, utf8(original.path.wstring()));
+        const SourceText source = cached ? original : read_source_text(context, utf8(path_text(original.path)));
         if (!cached) session->assert_current(source);
+        latency.mark("synchronize and reread source");
         reusable = true;
         const std::string pattern = str(args, "name_path", str(args, "pattern"));
         const auto require_capability = [&](const char* capability) {
@@ -3940,7 +4922,7 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
         const auto query_symbols = [&]() {
             if (cached) return *cached;
             require_capability("documentSymbolProvider");
-            return symbols(*session, source, control);
+            return symbols(*session, source, control, document_outline);
         };
         J::Array results;
         int64_t outside = 0, stale = 0, ignored = 0, owners_omitted = 0;
@@ -3951,13 +4933,14 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
         const bool grouped_diagnostics = operation == "diagnostics" &&
             (flag(args, "group_by_symbol") || !pattern.empty());
         const bool partial_outline = config.managed_projects && (operation == "symbols" || operation == "overview");
-        // A folder query opens its files one by one, and each didOpen restarts the 2 s quiet wait of servers without
-        // progress reports, so N files cost 2N seconds and time out. Document symbols come from the file itself: once
-        // this request saw the server's index ready, later files of the same folder query do not wait again.
+        // Bundled servers answer documentSymbol from the synchronized document. Workspace readiness still matters
+        // for cross-file navigation, managed projects, and custom server configurations.
         const bool index_seen_this_request = workspace_query && !first_for_server &&
                                              (operation == "symbols" || operation == "overview");
-        if (!cached && !partial_outline && !index_seen_this_request && (operation != "diagnostics" || grouped_diagnostics))
+        if (!cached && !partial_outline && !document_outline && !index_seen_this_request &&
+            (operation != "diagnostics" || grouped_diagnostics))
             session->wait_indexed(control, &source);
+        latency.mark("workspace index wait");
         if (operation == "diagnostics") {
             J::Object report = session->diagnostics(source, control).object();
             const bool grouped = flag(args, "group_by_symbol");
@@ -4018,7 +5001,7 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
                 if (!by_severity.empty()) by_file.emplace(shown_path(source), std::move(by_severity));
                 report.emplace("grouped", std::move(by_file));
             }
-            if (read_source_text(context, utf8(source.path.wstring())).sha256 != source.sha256) fail("file changed during diagnostics; retry");
+            if (read_source_text(context, utf8(path_text(source.path))).sha256 != source.sha256) fail("file changed during diagnostics; retry");
             report.emplace("path", shown_path(source)); report.emplace("sha256", source.sha256);
             report.emplace("coordinate_base", 1); report.emplace("position_encoding", "utf-16");
             std::set<std::string> reported_sources;
@@ -4167,18 +5150,88 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
                 {"type_definition", {"typeDefinitionProvider", "textDocument/typeDefinition"}},
                 {"implementation", {"implementationProvider", "textDocument/implementation"}},
                 {"references", {"referencesProvider", "textDocument/references"}},
+                {"incoming_calls", {"callHierarchyProvider", "textDocument/prepareCallHierarchy"}},
+                {"outgoing_calls", {"callHierarchyProvider", "textDocument/prepareCallHierarchy"}},
                 {"hover", {"hoverProvider", "textDocument/hover"}}};
             const auto method = operations.find(operation);
             if (method == operations.end()) reject_request("unknown LSP navigation operation");
             require_capability(method->second.first);
-            if (operation != "hover") session->wait_indexed(control, &source);
+            // Scope: references, implementation and the call hierarchy reach other translation units through the server's
+            //   project index; definition, declaration, type_definition and hover are answered from this file's own AST
+            //   and must never wait for an index. A project scope that is off or still building is reported as coverage
+            //   in the reply, never as a refusal.
+            const bool project_scope = operation == "references" || operation == "implementation" ||
+                                       operation == "incoming_calls" || operation == "outgoing_calls";
+            if (project_scope) {
+                // The wait is a request parameter, not a constant: an ordinary cross-file read waits the default, while a
+                // flow walk that must cross translation units asks for longer. Internal field, absent from every schema.
+                const auto budget = std::chrono::milliseconds(
+                    std::clamp<int64_t>(number(args, "index_wait_ms", 15000), 1000, 180000));
+                try { session->wait_indexed(control, &source, budget); }
+                catch (const IndexWarmingFailure&) {}
+            }
             // Index answers for unopened files are checked against current bytes: each reference must still spell it.
             const std::string expected = references ? identifier_at(source.text, at) : std::string{};
             J::Object params{{"textDocument", J::Object{{"uri", session->document_uri(source)}}}, {"position", at.json()}};
             if (references) params.emplace("context", J::Object{{"includeDeclaration", flag(args, "include_declaration")}});
             J raw = session->request(method->second.second, std::move(params), control);
+            if (operation == "incoming_calls" || operation == "outgoing_calls") {
+                // Call hierarchy (LSP 3.17): prepare returns the item for this position, then the server answers who
+                // calls it or what it calls. Both directions come from the server's own semantic model, so the rows are
+                // compiler-grade rather than a name guess; a server without callHierarchyProvider is refused above.
+                J::Array items;
+                if (std::holds_alternative<J::Array>(raw.value)) items = raw.array();
+                else if (!std::holds_alternative<std::nullptr_t>(raw.value)) items.push_back(raw);
+                if (items.empty())
+                    reject_request("the language server has no call hierarchy item at this position; name a function or method");
+                const J& entry = items.front();
+                const bool incoming = operation == "incoming_calls";
+                const J calls = session->request(incoming ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls",
+                                                J::Object{{"item", entry}}, control);
+                J::Array rows;
+                if (std::holds_alternative<J::Array>(calls.value)) {
+                    for (const auto& call : calls.array()) {
+                        control.check();
+                        const J* other = call.get(incoming ? "from" : "to");
+                        if (!other) continue;
+                        const J* uri = other->get("uri");
+                        const J* selection = other->get("selectionRange");
+                        if (!uri || !selection) continue;
+                        J::Object row{{"name", str(*other, "name", "")}, {"kind", number(*other, "kind", 0)}};
+                        // The class a member function belongs to: the server sends it as detail, and without it a bare
+                        // method name is ambiguous between classes (a chain or a target would match the wrong one).
+                        if (const std::string detail = str(*other, "detail", ""); !detail.empty())
+                            row.emplace("detail", detail);
+                        try {
+                            const fs::path other_path = from_uri(uri->string());
+                            const SourceText other_source = read_source_text(context, utf8(path_text(other_path)));
+                            const Range found = range(*selection);
+                            row.emplace("path", shown_path(other_source));
+                            row.emplace("line", found.start.line + 1);
+                            row.emplace("column", found.start.column + 1);
+                            // The call sites in the other function's body, so one reply shows the hop and where it is.
+                            if (const J* sites = call.get("fromRanges");
+                                sites && std::holds_alternative<J::Array>(sites->value)) {
+                                J::Array places;
+                                for (const auto& place : sites->array()) places.push_back(coordinates(range(place)));
+                                if (!places.empty()) row.emplace("call_sites", std::move(places));
+                            }
+                        } catch (const std::exception&) {
+                            // Outside the roots or unreadable: the row still names the caller.
+                        }
+                        rows.push_back(std::move(row));
+                    }
+                }
+                J::Object result{{"path", shown_path(source)}, {"sha256", source.sha256},
+                                 {"results", std::move(rows)}, {"backend", "lsp"}, {"precision", "semantic"},
+                                 {"operation", operation}};
+                if (rows.empty())
+                    result.emplace("note", incoming ? "no callers found for this symbol"
+                                                    : "this symbol calls nothing the server can name");
+                return result;
+            }
             if (operation == "hover") {
-                if (read_source_text(context, utf8(source.path.wstring())).sha256 != source.sha256) fail("file changed during hover; retry");
+                if (read_source_text(context, utf8(path_text(source.path))).sha256 != source.sha256) fail("file changed during hover; retry");
                 J::Object result{{"path", shown_path(source)}, {"sha256", source.sha256}, {"hover", raw}, {"backend", "lsp"}};
                 if (session->project_partial()) {
                     result.emplace("partial", true);
@@ -4207,7 +5260,7 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
                 try {
                     const fs::path target_path = from_uri(id);
                     if (path_excluded(config, target_path)) { ++ignored; continue; }
-                    target = read_source_text(context, utf8(target_path.wstring()));
+                    target = read_source_text(context, utf8(path_text(target_path)));
                 }
                 catch (const std::exception& e) {
                     const std::string message = e.what();
@@ -4217,7 +5270,7 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
                         message.ends_with(" is not valid Unicode source text")) { ++stale; continue; }
                     throw;
                 }
-                if (!dedup[target.path.wstring()].insert(raw_range->dump()).second) continue;
+                if (!dedup[path_text(target.path)].insert(raw_range->dump()).second) continue;
                 // Other configured languages are readable, but their bodies are never taken from an old server buffer.
                 const auto target_config = configuration(target, context, control.cancelled);
                 if (target_config && path_excluded(*target_config, target.path)) { ++ignored; continue; }
@@ -4229,7 +5282,7 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
                     from_index = true;
                 }
                 if (same_server && !from_index) session->assert_current(target);
-                auto& decoded = decoded_targets[target.path.wstring()];
+                auto& decoded = decoded_targets[path_text(target.path)];
                 if (decoded.sha256 != target.sha256) {
                     decoded.text = wide(target.text);
                     decoded.sha256 = target.sha256;
@@ -4256,23 +5309,23 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
                     if (line.size() == 240 && line.back() >= 0xD800 && line.back() <= 0xDBFF) line.pop_back();
                     result.emplace("line_text", utf8(line));
                 }
-                const bool owner_known = owners.contains(target.path.wstring());
+                const bool owner_known = owners.contains(path_text(target.path));
                 if (from_index && !owner_known && session->supports("documentSymbolProvider")) {
                     // Enclosing symbols need the document open; a bounded number per request keeps parsing cheap.
                     if (opened_for_owners < kOwnerFiles) { session->use(target, control); ++opened_for_owners; }
                     else ++owners_omitted;
                 }
                 if (session->supports("documentSymbolProvider") && same_server && (owner_known || session->is_open(target))) {
-                    auto owner = owners.find(target.path.wstring());
+                    auto owner = owners.find(path_text(target.path));
                     if (owner == owners.end()) {
-                        try { owner = owners.emplace(target.path.wstring(), symbols(*session, target, control)).first; }
+                        try { owner = owners.emplace(path_text(target.path), symbols(*session, target, control)).first; }
                         catch (const RejectedLspRequest&) {
                             control.check();
-                            owners_unavailable.insert(target.path.wstring());
-                            owner = owners.emplace(target.path.wstring(), std::vector<Symbol>{}).first;
+                            owners_unavailable.insert(path_text(target.path));
+                            owner = owners.emplace(path_text(target.path), std::vector<Symbol>{}).first;
                         }
                     }
-                    if (owners_unavailable.contains(target.path.wstring())) ++owners_omitted;
+                    if (owners_unavailable.contains(path_text(target.path))) ++owners_omitted;
                     const Symbol* enclosing = nullptr;
                     auto container_kind = [](int64_t kind) {
                         return kind == 1 || kind == 2 || kind == 3 || kind == 4 || kind == 5 || kind == 6 ||
@@ -4300,23 +5353,43 @@ J query_file(const std::string& operation, const J& args, const SourceText& orig
                     }
                 }
                 results.push_back(std::move(result));
-                if (read_source_text(context, utf8(target.path.wstring())).sha256 != target.sha256)
+                if (read_source_text(context, utf8(path_text(target.path))).sha256 != target.sha256)
                     fail("navigation target changed during the request; retry");
             }
         }
-        if (!cached && read_source_text(context, utf8(source.path.wstring())).sha256 != source.sha256)
+        if (!cached && read_source_text(context, utf8(path_text(source.path))).sha256 != source.sha256)
             fail("source changed during LSP navigation; retry");
         if (context.record_user_reads && (operation == "symbols" || operation == "overview"))
             remember_read_snapshot(context, source.path, source.sha256);
         J::Object response{{"path", shown_path(source)}, {"sha256", source.sha256}, {"mtime", source.mtime}, {"results", std::move(results)},
                            {"outside_roots", outside}, {"stale_locations", stale}, {"ignored_locations", ignored}, {"backend", "lsp"}};
+        // Phase 0: say how exact this answer is. A local parse is "syntax"; anything the server answered is
+        // "semantic". The two are never mixed silently, so an agent knows when to re-read after indexing.
+        response.emplace("precision", "semantic");
         if (owners_omitted) response.emplace("symbols_omitted", owners_omitted);  // enclosing symbol left out for these
         if (cached) {
             response.emplace("partial", false);
+            if (syntax) {
+                response["backend"] = "tree-sitter";
+                response["precision"] = "syntax";
+                response.emplace("syntax_only", true);
+            }
             return response;
         }
-        const auto warming = session->warming_timeout(&source);
+        const auto warming = document_outline ? std::nullopt : session->warming_timeout(&source);
         response.emplace("partial", static_cast<bool>(warming) || session->project_partial() || loose_scripts_cut);
+        // CONTRACT (coverage): name the scope that answered. A project-scope reply reads other translation units only when
+        //   the server's workspace index is on and has finished; otherwise the rows are translation-unit local, which the
+        //   reply states here and files.cpp renders, instead of waiting or failing.
+        if (operation == "references" || operation == "implementation" || operation == "incoming_calls" ||
+            operation == "outgoing_calls") {
+            const bool complete = config.indexes_workspace && !warming && !session->project_partial();
+            response.emplace("coverage", complete ? "project" : "file");
+            if (!complete)
+                response.emplace("coverage_reason", config.indexes_workspace
+                    ? "the project index is still building"
+                    : "project index off: set index=workspace in .shgrep/lsp.json for cross-file results");
+        }
         if (loose_scripts_cut)
             response.emplace("coverage_note", "only the first " + std::to_string(Session::kLooseScripts) +
                 " scripts of this package (no tsconfig.json or jsconfig.json) were opened; results can miss files. "
@@ -4368,8 +5441,7 @@ std::string lsp_failure_banner(const std::string& detail, const std::string& fal
     return failure_banner("LSP FAILURE", detail, fallback);
 }
 
-int64_t lsp_request_timeout_ms(const Json& arguments, const SearchContext& context,
-                               const std::shared_ptr<std::atomic_bool>& cancelled) {
+std::optional<int64_t> lsp_explicit_timeout_ms(const Json& arguments) {
     const J* options = arguments.get("arguments");
     if (options) options->object();
     const J* outer = arguments.get("timeout_ms");
@@ -4381,29 +5453,46 @@ int64_t lsp_request_timeout_ms(const Json& arguments, const SearchContext& conte
             fail("top-level and arguments.timeout_ms must agree");
         return value;
     }
+    return std::nullopt;
+}
+
+int64_t lsp_request_timeout_ms(const Json& arguments, const SearchContext& context,
+                               const std::shared_ptr<std::atomic_bool>& cancelled) {
+    if (const auto timeout = lsp_explicit_timeout_ms(arguments)) return *timeout;
+    const J* options = arguments.get("arguments");
     if (options && str(*options, "check", "lsp") != "lsp") return 300000;
     const Control control{request_deadline(Clock::now() + std::chrono::milliseconds(300000)), cancelled};
     control.check();
     if (!options || options->get("paths") || str(arguments, "method") == "lsp.restart_language_server")
         return 300000;
     if (options->get("path") && options->get("relative_path")) return 300000;
-    const std::string path = str(*options, "path", str(*options, "relative_path"));
-    if (path.empty()) return 300000;
-    bool directory = false;
-    const SourceText source = source_descriptor(context, path, &directory);
-    if (directory) return 300000;
-    const auto config = configuration(source, context, cancelled);
-    control.check();
-    if (!config) return 300000;
-    const auto session = existing_session_for(*config);
-    if (!session) return 300000;
-    std::unique_lock<std::timed_mutex> lock(session->mutex, std::try_to_lock);
-    if (!lock.owns_lock()) return 300000;
-    const J status = session->status();
-    control.check();
-    const J* uptime = status.get("uptime_seconds");
-    return str(status, "indexing_state") == "ready" && uptime &&
-           !std::holds_alternative<std::nullptr_t>(uptime->value) ? 180000 : 300000;
+    // This only picks a deadline. The path is the agent's raw input, before run_lsp_tool maps aliases and drops a
+    // leading workspace-folder name, so a path that does not resolve here gets the long deadline and the call itself
+    // reports or repairs it (it used to fail the whole call with "not found" before any repair ran).
+    try {
+        const J* path_value = options->get("path") ? options->get("path") : options->get("relative_path");
+        if (!path_value || !std::holds_alternative<std::string>(path_value->value)) return 300000;
+        const std::string path = path_value->string();
+        if (path.empty()) return 300000;
+        bool directory = false;
+        const SourceText source = source_descriptor(context, path, &directory);
+        if (directory) return 300000;
+        const auto config = configuration(source, context, cancelled, false);
+        control.check();
+        if (!config) return 300000;
+        const auto session = existing_session_for(*config);
+        if (!session) return 300000;
+        std::unique_lock<std::timed_mutex> lock(session->mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return 300000;
+        const J status = session->status();
+        control.check();
+        const J* uptime = status.get("uptime_seconds");
+        return str(status, "indexing_state") == "ready" && uptime &&
+               !std::holds_alternative<std::nullptr_t>(uptime->value) ? 180000 : 300000;
+    } catch (const std::exception&) {
+        control.check();  // a cancellation or expiry still ends the call
+        return 300000;
+    }
 }
 
 std::shared_timed_mutex& workspace_operation_mutex() {
@@ -4420,7 +5509,19 @@ std::optional<bool> configured_extension(const fs::path& root, const std::string
     static std::mutex mutex;
     // By lower-case UTF-8 config path: write stamp, then the claimed extensions (nullopt: unreadable or invalid).
     static std::map<std::string, std::pair<std::string, std::optional<std::set<std::string>>>> cache;
-    std::wstring config = (root / L".shgrep" / L"lsp.json").wstring();
+#if defined(__linux__)
+    const auto native_config = root / ".shgrep" / "lsp.json";
+    const auto config = path_text(native_config);
+    struct stat data{};
+    if (lstat(native_config.c_str(), &data) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return false;
+        return std::nullopt;
+    }
+    if (!S_ISREG(data.st_mode)) return std::nullopt;
+    const auto stamp = native_stamp(native_config);
+    if (stamp.empty()) return std::nullopt;
+#else
+    std::wstring config = path_text((root / L".shgrep" / L"lsp.json"));
     if (!config.starts_with(L"\\\\?\\")) {  // same long-path spelling as configs_from_disk
         if (config.starts_with(L"\\\\")) config = L"\\\\?\\UNC\\" + config.substr(2);
         else config = L"\\\\?\\" + config;
@@ -4436,14 +5537,21 @@ std::optional<bool> configured_extension(const fs::path& root, const std::string
     const std::string stamp = std::to_string(data.ftLastWriteTime.dwHighDateTime) + ":" +
         std::to_string(data.ftLastWriteTime.dwLowDateTime) + ":" + std::to_string(data.nFileSizeHigh) + ":" +
         std::to_string(data.nFileSizeLow);
+#endif
     std::lock_guard lock(mutex);
-    auto& entry = cache[lower(utf8(config))];
+    auto& entry = cache[path_case(utf8(config))];
     if (entry.first != stamp) {
         std::optional<std::set<std::string>> claimed;
         try {
-            std::ifstream file(fs::path(config), std::ios::binary);
+#if defined(__linux__)
+            SearchContext metadata_context;
+            metadata_context.allowed_roots = {root};
+            const std::string text = read_source_text(metadata_context, native_config.native()).text;
+#else
+            std::ifstream file(native_path(config), std::ios::binary);
             if (!file) throw std::runtime_error("unreadable");
             const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+#endif
             const J json = J::parse(text);
             const J* servers = json.get("servers");
             if (!servers) throw std::runtime_error("no servers array");
@@ -4473,9 +5581,9 @@ bool plain_text_format(const std::string& extension) {
 }
 
 bool lsp_required(const std::filesystem::path& path, const std::filesystem::path& root) {
-    const std::string name = lower(utf8(path.filename().wstring()));
+    const std::string name = path_key(path.filename());
     if (name == "cmakelists.txt" || name == "makefile" || name == "gnumakefile") return true;
-    const std::string extension = lower(utf8(path.extension().wstring()));
+    const std::string extension = path_key(path.extension());
     if (extension == ".in") return lsp_required(path.stem(), root);
     for (const auto& server : bundled_servers())
         if (std::find(server.extensions.begin(), server.extensions.end(), extension) != server.extensions.end()) return true;
@@ -4505,7 +5613,7 @@ bool lsp_read_required(const std::filesystem::path& path, const std::filesystem:
 
 std::string lsp_fallback_reason(const SourceText& source, const Json& arguments, const SearchContext& context,
                                 const std::shared_ptr<std::atomic_bool>& cancelled) {
-    Json::Object query{{"path", utf8(source.path.wstring())}, {"depth", 0}};
+    Json::Object query{{"path", utf8(path_text(source.path))}, {"depth", 0}};
     if (const Json* timeout = arguments.get("timeout_ms")) query.emplace("timeout_ms", *timeout);
     try { (void)lsp_query("overview", query, context, cancelled); }
     catch (const RejectedLspRequest& e) {
@@ -4524,7 +5632,7 @@ std::string require_text_access(const SourceText& source, const Json& arguments,
                                 const std::shared_ptr<std::atomic_bool>& cancelled) {
     const bool allow_fallback = flag(arguments, "allow_text_fallback");
     if (!lsp_required(source.path, source.root)) return {};
-    const std::string path = utf8(source.path.wstring());
+    const std::string path = utf8(path_text(source.path));
     // The refusal names the edit calls to make instead, with this file filled in (arXiv 2609.35381).
     std::string json_path = path;
     std::replace(json_path.begin(), json_path.end(), '\\', '/');
@@ -4539,6 +5647,159 @@ std::string require_text_access(const SourceText& source, const Json& arguments,
     return lsp_failure_banner(reason, "Explicit text fallback for " + path);
 }
 
+bool search_lsp_policy_upgrade() {
+    static const bool upgrade = [] {
+#if defined(__linux__)
+        return lower(environment_value("SHGREP_SEARCH_LSP_POLICY")) != "status";
+#else
+        wchar_t value[16] = {};
+        const DWORD length = GetEnvironmentVariableW(L"SHGREP_SEARCH_LSP_POLICY", value, 16);
+        return !(length == 6 && CompareStringOrdinal(value, 6, L"status", 6, TRUE) == CSTR_EQUAL);
+#endif
+    }();
+    return upgrade;
+}
+
+std::optional<std::vector<SymbolSpan>> cached_symbol_spans(const SourceText& source, const SearchContext& context,
+                                                           const std::shared_ptr<std::atomic_bool>& cancelled) {
+    auto* index = loaded_symbol_index.load();
+    if (!index || source.sha256.empty()) return std::nullopt;
+    try {
+        const auto config = configuration(source, context, cancelled, false);
+        if (!config || config->managed_projects) return std::nullopt;
+        auto symbols = cpp_syntax(*config, source)
+            ? index->find(syntax_index_key(*config, source.path), source.sha256, false) : std::nullopt;
+        if (!symbols) symbols = index->find(symbol_index_key(*config, source.path), source.sha256, false);
+        if (!symbols) return std::nullopt;
+        std::vector<SymbolSpan> spans;
+        spans.reserve(symbols->size());
+        for (auto& symbol : *symbols) {
+            if (cancelled && cancelled->load()) fail("read cancelled");
+            if (symbol.extent.start.line < 0 || symbol.extent.end.line < symbol.extent.start.line) continue;
+            spans.push_back({std::move(symbol.name_path), symbol.extent.start.line + 1, symbol.extent.end.line + 1});
+        }
+        return spans;
+    } catch (const std::exception&) {
+        if (cancelled && cancelled->load()) throw;
+        return std::nullopt;
+    }
+}
+
+static std::optional<std::vector<SymbolSpan>> lsp_symbol_spans(const SourceText& source, const SearchContext& context,
+                                                               const std::shared_ptr<std::atomic_bool>& cancelled) {
+    // Why no outline came back, logged once per reason and process so a policy that never fires is visible.
+    const auto skipped = [&](const std::string& reason) {
+        static std::mutex logged_mutex;
+        static std::set<std::string> logged;
+        std::lock_guard logged_lock(logged_mutex);
+        if (logged.size() < 64 && logged.insert(reason.substr(0, 120)).second)
+            index_log(false, "symbol spans skipped for " + utf8(path_text(source.path)) + ": " + reason);
+        return std::nullopt;
+    };
+    try {
+        SearchContext quiet = context;
+        quiet.record_user_reads = false;  // the caller records its own read
+        const J outline = lsp_query("overview", J::Object{{"path", utf8(path_text(source.path))}, {"depth", static_cast<int64_t>(-1)}}, quiet, cancelled);
+        if (flag(outline, "partial")) return skipped("the symbol outline is partial");
+        if (!source.sha256.empty() && str(outline, "sha256") != source.sha256)
+            return skipped("the symbol outline covers different file bytes");
+        const J* results = outline.get("results");
+        if (!results || !std::holds_alternative<J::Array>(results->value)) return skipped("the outline had no results");
+        std::vector<SymbolSpan> spans;
+        for (const auto& row : results->array()) {
+            const J* extent = std::holds_alternative<J::Object>(row.value) ? row.get("range") : nullptr;
+            if (!extent) continue;
+            const int64_t first = number(*extent, "start_line", 0), last = number(*extent, "end_line", 0);
+            if (first < 1 || last < first) continue;
+            spans.push_back({str(row, "name_path"), first, last});
+        }
+        return spans;
+    } catch (const std::exception& error) {
+        if (cancelled && cancelled->load()) throw;
+        return skipped(std::string("outline failed: ") + error.what());  // the caller answers without symbol structure
+    }
+}
+
+// CONTRACT (research 11): a unique old_text edit of a programming file is applied when it stays inside one symbol or
+//   outside all of them; it is refused only when it spans two sibling symbols, where a text edit can silently cut a
+//   declaration apart. Refusing every code text edit cost 15 turns in 30 cases of the 2026-11-10 run, and forcing a
+//   different tool lowers success (arXiv 2608.13568, 2609.34971); guarding the action keeps it (SWE-agent, 2405.15793).
+std::string code_text_edit_policy(const SourceText& descriptor, const Json& arguments, const SearchContext& context,
+                                  const std::shared_ptr<std::atomic_bool>& cancelled) {
+    const J* edits = arguments.get("edits");
+    if (!edits || !std::holds_alternative<J::Array>(edits->value)) return {};
+    std::optional<SourceText> loaded;
+    if (descriptor.sha256.empty()) loaded = read_source_text(context, utf8(path_text(descriptor.path)));
+    const SourceText& source = loaded ? *loaded : descriptor;
+    const LogicalText logical(source.text);
+    const auto line_of = [&](size_t at) {
+        return 1 + static_cast<int64_t>(std::count(logical.text.begin(), logical.text.begin() + static_cast<ptrdiff_t>(at), '\n'));
+    };
+    struct Match { size_t edit; int64_t first, last; };
+    std::vector<Match> matches;
+    size_t index = 0;
+    for (const auto& item : edits->array()) {
+        ++index;
+        if (!std::holds_alternative<J::Object>(item.value)) continue;
+        const J* old_text = item.get("old_text");
+        if (!old_text || !std::holds_alternative<std::string>(old_text->value)) continue;
+        const std::string needle = LogicalText(old_text->string()).text;
+        if (needle.empty()) continue;
+        const bool every = flag(item, "replace_all");
+        std::vector<size_t> found;
+        for (size_t at = logical.text.find(needle); at != std::string::npos && found.size() < 1000;
+             at = logical.text.find(needle, at + needle.size())) {
+            if (cancelled && cancelled->load()) fail("edit cancelled");
+            found.push_back(at);
+            if (!every && found.size() > 1) break;
+        }
+        // Missing or ambiguous old_text is edit_file's to refuse, with the matching lines.
+        if (found.empty() || (!every && found.size() != 1)) continue;
+        for (const size_t at : found) {
+            // Whitespace at either end of old_text touches no symbol.
+            size_t begin = at, end = at + needle.size();
+            while (begin < end && std::isspace(static_cast<unsigned char>(logical.text[begin]))) ++begin;
+            while (end > begin && std::isspace(static_cast<unsigned char>(logical.text[end - 1]))) --end;
+            if (begin < end) matches.push_back({index, line_of(begin), line_of(end - 1)});
+        }
+    }
+    if (matches.empty()) return {};
+    const auto spans = lsp_symbol_spans(source, context, cancelled);
+    if (!spans) return "[policy: code text edit; the file's symbols are unavailable, so symbol boundaries were not checked]\n";
+    const auto contains = [](const SymbolSpan& outer, const SymbolSpan& inner) {
+        return outer.start_line <= inner.start_line && outer.end_line >= inner.end_line;
+    };
+    const auto lines = [](const SymbolSpan& span) {
+        return " (lines " + std::to_string(span.start_line) + "-" + std::to_string(span.end_line) + ")";
+    };
+    const std::string path = utf8(path_text(source.path));
+    std::string note;
+    for (const auto& match : matches) {
+        // One-line symbols (fields, enum members) share lines with their siblings, so only longer ones count.
+        std::vector<const SymbolSpan*> touched;
+        for (const auto& span : *spans)
+            if (span.end_line > span.start_line && span.start_line <= match.last && span.end_line >= match.first)
+                touched.push_back(&span);
+        for (size_t a = 0; a < touched.size(); ++a)
+            for (size_t b = a + 1; b < touched.size(); ++b) {
+                if (contains(*touched[a], *touched[b]) || contains(*touched[b], *touched[a])) continue;
+                throw UsageError(path + ": edit " + std::to_string(match.edit) + " old_text spans " + touched[a]->name_path +
+                    lines(*touched[a]) + " and " + touched[b]->name_path + lines(*touched[b]) +
+                    "; a code text edit stays inside one symbol. Split it into one edit per symbol, or use the lsp tool: "
+                    "method=edit.replace_symbol_body with name_path=\"" + touched[a]->name_path + "\" for a whole symbol, or "
+                    "method=edit.insert_after_symbol to add code between symbols. Nothing was written.");
+            }
+        if (!note.empty()) continue;
+        const SymbolSpan* deepest = nullptr;
+        for (const auto* span : touched)
+            if (span->start_line <= match.first && span->end_line >= match.last &&
+                (!deepest || contains(*deepest, *span))) deepest = span;
+        note = deepest ? "[policy: code text edit inside " + deepest->name_path + lines(*deepest) + "]\n"
+                       : "[policy: code text edit outside symbols]\n";
+    }
+    return note;
+}
+
 bool lsp_configured(const SourceText& source, const SearchContext& context) {
     return configuration(source, context, nullptr).has_value();
 }
@@ -4550,7 +5811,7 @@ std::string lsp_index_fingerprint(const SearchContext& context, const std::files
                                   const std::shared_ptr<std::atomic_bool>& cancelled) {
     // Only `root`'s configuration: the meaning index covers one root, and setup prepared meanwhile for another root
     // (a folder query there runs CMake setup) must not invalidate it.
-    std::vector<std::string> rows;
+    std::vector<std::string> rows{std::string(cpp_outline_version())};
     {
         if (cancelled && cancelled->load()) throw std::runtime_error("meaning search cancelled");
         for (const auto& config : configs(root, context, cancelled, false)) {
@@ -4562,12 +5823,12 @@ std::string lsp_index_fingerprint(const SearchContext& context, const std::files
             for (const auto& [extension, language] : config.extension_languages) languages[extension] = language;
             for (const auto& [name, value] : config.environment)
                 environment.emplace_back(J::Array{utf8(name), utf8(value)});
-            for (const auto& folder : config.workspace_roots) roots.emplace_back(utf8(folder.wstring()));
+            for (const auto& folder : config.workspace_roots) roots.emplace_back(utf8(path_text(folder)));
             rows.push_back(J(J::Object{{"key", config.key}, {"command", std::move(command)},
                 {"extensions", std::move(extensions)}, {"environment", std::move(environment)},
                 {"roots", std::move(roots)}, {"ignored_paths", std::move(ignored)},
-                {"extension_languages", std::move(languages)}, {"root", utf8(config.root.wstring())},
-                {"working_directory", utf8(config.working_directory.wstring())}, {"dotnet", utf8(config.dotnet.wstring())},
+                {"extension_languages", std::move(languages)}, {"root", utf8(path_text(config.root))},
+                {"working_directory", utf8(path_text(config.working_directory))}, {"dotnet", utf8(path_text(config.dotnet))},
                 {"initialization", config.initialization},
                 {"settings", config.settings}}).dump());
         }
@@ -4591,7 +5852,7 @@ std::set<std::string> language_noticed;  // bundled servers already warned about
 
 void lsp_note_listed_file(std::string_view path) {
     if (path.empty() || listed_extensions.size() >= 256) return;
-    const std::string ext = language_extension(fs::path(wide(std::string(path))));
+    const std::string ext = language_extension(native_path(std::string(path)));
     if (!ext.empty()) listed_extensions.insert(ext);
 }
 
@@ -4625,7 +5886,7 @@ std::string lsp_language_notice(const SearchContext& context) {
             try {
                 SearchContext quiet = context;
                 quiet.record_user_reads = false;  // not the user's read
-                const J json = J::parse(read_source_text(quiet, utf8(config.wstring())).text);
+                const J json = J::parse(read_source_text(quiet, utf8(path_text(config))).text);
                 bundled = flag(json, "bundled", true);
                 if (const J* servers = json.get("servers"))
                     for (const auto& server : servers->array())
@@ -4643,8 +5904,10 @@ std::string lsp_language_notice(const SearchContext& context) {
     std::vector<std::string> problems;
     for (const BundledServer* server : relevant) {
         std::string shown;  // the listed extensions this server would handle and no custom server owns
+        // language_extension() files CMakeLists.txt under .cmake, so the notice names both.
         for (const auto& ext : server->extensions)
-            if (listed.contains(ext) && !owned.contains(ext)) shown += (shown.empty() ? "" : ", ") + ext;
+            if (listed.contains(ext) && !owned.contains(ext))
+                shown += (shown.empty() ? "" : ", ") + (ext == ".cmake" ? std::string("CMakeLists.txt/.cmake") : ext);
         if (shown.empty()) continue;
         std::error_code error;
         const bool installed = !base.empty() && fs::is_regular_file(base / server->executable, error);
@@ -4657,7 +5920,7 @@ std::string lsp_language_notice(const SearchContext& context) {
         if (!installed)
             missing += (missing.empty() ? "" : "; ") + std::string(server->name) + " (" + server->language + ", for the " +
                        shown + " files listed) at " +
-                       (base.empty() ? std::string("lsp\\ beside shgrep.exe") : utf8((base / server->executable).wstring()));
+                       (base.empty() ? std::string("lsp\\ beside shgrep.exe") : utf8(path_text((base / server->executable))));
         else
             problems.push_back(std::string("the bundled ") + server->name + " for the " + shown + " files listed " + problem);
     }
@@ -4680,8 +5943,13 @@ std::future<void> warmup_done;
 
 void start_language_servers(const SearchContext& context) {
     if (context.read_only || context.allowed_roots.empty()) return;  // --read-only exposes no semantic tools
+#if defined(__linux__)
+    const bool warmup_disabled = environment_value("SHGREP_LSP_WARMUP") == "0";
+#else
     wchar_t value[4] = {};
-    if (GetEnvironmentVariableW(L"SHGREP_LSP_WARMUP", value, 4) == 1 && value[0] == L'0') {
+    const bool warmup_disabled = GetEnvironmentVariableW(L"SHGREP_LSP_WARMUP", value, 4) == 1 && value[0] == L'0';
+#endif
+    if (warmup_disabled) {
         index_log(false, "language server warm-up off (SHGREP_LSP_WARMUP=0); servers start on first use");
         return;
     }
@@ -4713,9 +5981,9 @@ void start_language_servers(const SearchContext& context) {
                     //   files in any other root for workspace-wide servers (C#, TypeScript), which may never be queried.
                     std::vector<std::string> files;
                     if (config.bundled) {
-                        files = source_paths(context, utf8(root.wstring()), config.extensions, control.deadline, cancelled);
+                        files = source_paths(context, utf8(path_text(root)), config.extensions, control.deadline, cancelled);
                         std::erase_if(files, [&](const std::string& file) {
-                            const fs::path native(wide(file));
+                            const fs::path native = native_path(file);
                             return file_path_role(root, native, language_extension(native), &probe) != FileRole::source;
                         });
                         if (files.empty()) {
@@ -4763,11 +6031,272 @@ void stop_language_server_warmup() {
     else warmup_thread.detach();
 }
 
+// External entry point (lsp.hpp): the worker above is internal to this file.
+void prewarm(const SearchContext& context, std::chrono::milliseconds budget) {
+    prewarm_background(context, budget);
+}
+
 Json lsp_query(const std::string& operation, const Json& arguments, const SearchContext& context,
                const std::shared_ptr<std::atomic_bool>& cancelled) {
     const int64_t timeout = number(arguments, "timeout_ms", 180000);
     if (timeout < 1 || timeout > 300000) fail("timeout_ms must be 1-300000");
     const Control control{request_deadline(Clock::now() + std::chrono::milliseconds(timeout)), cancelled};
+    if (operation == "trace_flow") {
+        // Phase 3: the answer to "how does this reach that" is a chain, not a hit list. Each hop is one call-hierarchy
+        // question to the server, so the chain is compiler-grade. A hop is addressed by name first and afterwards by the
+        // position the previous reply returned, which is why no symbol lookup is repeated per level.
+        const std::string entry_path = str(arguments, "path");
+        const std::string entry_name = str(arguments, "name_path");
+        if (entry_path.empty() || entry_name.empty())
+            reject_request("trace_flow needs path and name_path of the entry symbol");
+        // A flow question crosses several calls, so the default is deeper than the call-hierarchy lists'. The node
+        // budget is what stops a fan-out (a hot symbol with 40 callers at every level) from turning one call into
+        // hundreds of server requests.
+        const int64_t depth = std::clamp<int64_t>(number(arguments, "depth", 4), 1, 8);
+        constexpr size_t kFlowNodes = 64;
+        // Models name the direction in their own words; the chain understands incoming and outgoing, so the common
+        // synonyms are folded here instead of costing a turn ("callers" and "forward" in the 2026-11 runs).
+        std::string direction = lower(str(arguments, "direction", "incoming"));
+        if (direction == "outgoing" || direction == "forward" || direction == "callees" || direction == "down" ||
+            direction == "downstream")
+            direction = "outgoing";
+        else if (direction == "incoming" || direction == "backward" || direction == "callers" || direction == "up" ||
+                 direction == "upstream")
+            direction = "incoming";
+        else
+            reject_request("trace_flow direction must be incoming or outgoing; callers/backward/up/upstream and "
+                           "callees/forward/down/downstream are accepted too");
+        const bool incoming = direction == "incoming";
+        const char* hop_operation = incoming ? "incoming_calls" : "outgoing_calls";
+        // The symbol the walk has to reach. With a target the reply is the one path that answers the question; without
+        // one it is every edge the walk reached, which is what an exploratory call wants.
+        const std::string target = str(arguments, "target");
+        // A member function reaches the server as a bare name and its class lives in the server's detail text, so a
+        // target is compared against detail::name as well as the plain name, with / and :: folded and the declaration
+        // keyword dropped.
+        const auto normalize = [](std::string value) {
+            value = lower(std::move(value));
+            for (const std::string_view kind : {"class ", "struct ", "union ", "enum ", "namespace "})
+                if (value.rfind(kind, 0) == 0) { value.erase(0, kind.size()); break; }
+            std::string folded;
+            for (const char c : value) {
+                if (c == '/') folded += "::";
+                else if (c != ' ' && c != '\t' && c != '\'') folded += c;
+            }
+            return folded;
+        };
+        const std::string wanted = normalize(target);
+        const auto reaches_target = [&](const std::string& name, const std::string& detail) {
+            if (wanted.empty()) return false;
+            const std::string bare = normalize(name);
+            if (bare.empty()) return false;
+            if (!detail.empty()) {
+                const std::string qualified = normalize(detail + "::" + name);
+                if (qualified == wanted || qualified.ends_with("::" + wanted)) return true;
+            }
+            return wanted.find("::") == std::string::npos && bare == wanted;
+        };
+        struct Node {
+            std::string path, name, detail;
+            int64_t line = 0, column = 0, level = 0, parent = -1;
+            size_t children = 0;
+            bool by_name = false, has_site = false, failed = false;
+            J call_site;
+        };
+        Node start;
+        start.path = entry_path;
+        start.name = entry_name;
+        start.by_name = true;
+        // The graph is a vector addressed by index, not by pointer: one level's fan-out grows it while that level runs.
+        std::vector<Node> nodes;
+        nodes.push_back(std::move(start));
+        std::vector<int64_t> frontier{0};
+        std::set<std::string> seen;
+        J::Array hops;
+        int64_t matched = -1, levels = 0, answered = 0;
+        bool budget_hit = false, limited = false, warming = false;
+        std::string coverage_reason, warming_note;
+        for (int64_t level = 1; level <= depth && !frontier.empty(); ++level) {
+            levels = level;
+            std::vector<int64_t> next;
+            for (const int64_t index : frontier) {
+                control.check();
+                const Node node = nodes[static_cast<size_t>(index)];
+                const std::string key = node.path + ":" + std::to_string(node.line) + ":" +
+                                        std::to_string(node.column) + ":" + node.name;
+                if (!seen.insert(key).second) continue;
+                if (nodes.size() >= kFlowNodes) { budget_hit = true; break; }
+                J::Object query{{"path", node.path}};
+                if (node.by_name) query.emplace("name_path", node.name);
+                else { query.emplace("line", node.line); query.emplace("column", node.column); }
+                // A cold workspace indexes for minutes, and every hop then answers from a single translation unit, so the walk
+                // ended at the file boundary and read as "no callers" in the 2026-11 runs. The entry hop waits for the index
+                // itself, bounded well inside the client's own tool timeout; deeper hops use the ordinary wait.
+                if (node.level == 0)
+                    query.emplace("index_wait_ms", std::clamp<int64_t>(timeout - 10000, 15000, 90000));
+                J answer;
+                bool hop_failed = false;
+                try { answer = lsp_query(hop_operation, J(query), context, cancelled); }
+                catch (const std::exception& error) {
+                    // One branch that cannot be followed ends here and says why; the rest of the chain still returns.
+                    nodes[static_cast<size_t>(index)].failed = true;
+                    hops.push_back(J::Object{{"level", level}, {"from", node.name}, {"path", node.path},
+                                             {"error", error.what()}});
+                    hop_failed = true;
+                }
+                if (hop_failed) continue;
+                ++answered;
+                // A hop answered from one translation unit makes the whole chain translation-unit local, so the reply
+                // carries the server's own reason instead of passing as a project-wide answer.
+                if (str(answer, "coverage") == "file") {
+                    limited = true;
+                    if (coverage_reason.empty()) coverage_reason = str(answer, "coverage_reason");
+                }
+                // The index is still being built: the hops so far only saw the files it covers, so this is not "no
+                // callers", it is "not indexed yet". The reply says which server and how far it got, so the model can
+                // decide to repeat the call instead of reading the code by hand.
+                if (const J* state = answer.get("index_warming"); state && std::holds_alternative<J::Object>(state->value)) {
+                    warming = true;
+                    if (warming_note.empty()) {
+                        const std::string busy = str(*state, "indexing", "");
+                        warming_note = str(*state, "server", "the language server") +
+                                       (busy.empty() ? " is still indexing the workspace" : " is indexing (" + busy + ")");
+                    }
+                }
+                const J* rows = answer.get("results");
+                if (!rows || !std::holds_alternative<J::Array>(rows->value)) continue;
+                for (const auto& row : rows->array()) {
+                    control.check();
+                    const std::string name = str(row, "name", "");
+                    const std::string detail = str(row, "detail", "");
+                    const std::string hop_path = str(row, "path", "");
+                    // The call site is what proves the edge: a range in the caller's body for incoming calls, in this
+                    // node's body for outgoing ones. An edge the server reported without one is marked unverified
+                    // instead of passing as a plain link.
+                    J::Object site;
+                    if (const J* sites = row.get("call_sites"); sites && std::holds_alternative<J::Array>(sites->value)) {
+                        for (const auto& place : sites->array()) {
+                            if (!std::holds_alternative<J::Object>(place.value)) continue;
+                            site = place.object();
+                            site["path"] = J(incoming ? hop_path : node.path);
+                            break;
+                        }
+                    }
+                    const bool has_site = !site.empty();
+                    J::Object hop{{"level", level}, {"from", node.name}, {"symbol", name}};
+                    if (!detail.empty()) hop.emplace("detail", detail);
+                    if (!hop_path.empty()) hop.emplace("path", hop_path);
+                    if (const J* line = row.get("line")) hop.emplace("line", *line);
+                    if (const J* column = row.get("column")) hop.emplace("column", *column);
+                    if (has_site) hop.emplace("call_site", J(site));
+                    hop.emplace("verified", has_site);
+                    if (!has_site)
+                        hop.emplace("unverified", "the server reported this edge without a call site it could read");
+                    hops.push_back(std::move(hop));
+                    if (hop_path.empty() || name.empty()) continue;
+                    Node child;
+                    child.path = hop_path;
+                    child.name = name;
+                    child.detail = detail;
+                    child.line = number(row, "line", 0);
+                    child.column = number(row, "column", 0);
+                    child.level = level;
+                    child.parent = index;
+                    child.has_site = has_site;
+                    if (has_site) child.call_site = J(site);
+                    nodes[static_cast<size_t>(index)].children += 1;
+                    next.push_back(static_cast<int64_t>(nodes.size()));
+                    nodes.push_back(std::move(child));
+                    if (matched < 0 && reaches_target(name, detail)) matched = static_cast<int64_t>(nodes.size()) - 1;
+                }
+            }
+            // A target found at this level is the shortest path to it: deeper levels cannot improve on it.
+            if (matched >= 0 || budget_hit) break;
+            frontier = std::move(next);
+        }
+        // A target that is the entry itself is already reached: the answer is the entry, not a failed walk.
+        if (matched < 0 && reaches_target(entry_name, "")) matched = 0;
+        J::Object result{{"entry", entry_name}, {"path", entry_path}, {"direction", direction},
+                         {"depth", depth}, {"backend", "lsp"}, {"precision", "semantic"}};
+        if (matched >= 0) {
+            // One ordered path from the entry to the target, every step carrying the call site that proves it. This is
+            // the answer; a flat edge list would leave the model to rebuild it, one turn per hop.
+            std::vector<int64_t> order;
+            for (int64_t at = matched; at >= 0; at = nodes[static_cast<size_t>(at)].parent)
+                order.push_back(at);
+            std::reverse(order.begin(), order.end());
+            J::Array chain;
+            std::string summary;
+            for (size_t i = 0; i < order.size(); ++i) {
+                const Node& node = nodes[static_cast<size_t>(order[i])];
+                J::Object step{{"step", static_cast<int64_t>(i) + 1}, {"symbol", node.name}};
+                if (!node.detail.empty()) step.emplace("detail", node.detail);
+                step.emplace("path", node.path);
+                if (node.line > 0) step.emplace("line", node.line);
+                if (node.column > 0) step.emplace("column", node.column);
+                if (node.parent >= 0) {
+                    if (node.has_site) step.emplace("call_site", node.call_site);
+                    step.emplace("verified", node.has_site);
+                }
+                chain.push_back(std::move(step));
+                if (!summary.empty()) summary += (incoming ? " <- " : " -> ");
+                summary += node.name + " (" + node.path +
+                           (node.line > 0 ? ":" + std::to_string(node.line) : std::string()) + ")";
+            }
+            result.emplace("found", true);
+            result.emplace("target", target);
+            result.emplace("chain", std::move(chain));
+            result.emplace("length", static_cast<int64_t>(order.size()) - 1);
+            result.emplace("summary", summary);
+        } else {
+            // Every symbol the walk could not follow further ends the chain there and says which reason applies: no
+            // callers answers "nothing uses this", a depth end means one more call would go further.
+            J::Array terminals;
+            size_t omitted = 0;
+            for (const Node& node : nodes) {
+                if (node.children > 0) continue;
+                if (terminals.size() >= 20u) { ++omitted; continue; }
+                J::Object end{{"symbol", node.name}, {"path", node.path}, {"level", node.level}};
+                if (node.line > 0) end.emplace("line", node.line);
+                std::string reason;
+                if (node.level >= depth) reason = "depth limit: raise depth to follow this branch further";
+                else if (node.failed) reason = "the call hierarchy could not be read here; the edge above carries the error";
+                else if (warming) reason = "no callers in the indexed files so far; the project index is still building";
+                else reason = incoming ? "no callers the server could name" : "calls nothing the server could name";
+                end.emplace("reason", reason);
+                terminals.push_back(std::move(end));
+            }
+            if (!hops.empty()) result.emplace("hops", std::move(hops));
+            if (!target.empty()) {
+                result.emplace("found", false);
+                result.emplace("target", target);
+                result.emplace("searched", J::Object{{"levels", levels}, {"symbols", static_cast<int64_t>(nodes.size())}});
+                result.emplace("note", "the target was not reached within depth " + std::to_string(depth) +
+                    (warming ? " while the project index was still building, so callers in unindexed files are missing" :
+                               std::string()) +
+                    "; the edges this walk did reach follow");
+            } else if (hops.empty()) {
+                result.emplace("note", "no hops found from this entry symbol");
+            }
+            if (!terminals.empty()) result.emplace("terminal", std::move(terminals));
+            if (omitted) result.emplace("terminal_omitted", static_cast<int64_t>(omitted));
+        }
+        if (warming) {
+            result.emplace("partial", true);
+            result.emplace("index_warming", warming_note +
+                "; call hierarchy only covers the files indexed so far, so repeat this call when it finishes");
+        }
+        if (budget_hit) result.emplace("truncated", "the walk stopped after " + std::to_string(kFlowNodes) +
+                                                    " symbols; narrow the entry or lower depth");
+        if (answered > 0) {
+            result.emplace("coverage", limited ? "file" : "project");
+            if (limited)
+                result.emplace("coverage_reason", coverage_reason.empty()
+                    ? std::string("a hop was answered from one translation unit") : coverage_reason);
+        }
+        return result;
+    }
+    if (arguments.get("target")) reject_request("target requires operation=trace_flow");
     if (arguments.get("detail")) {
         const std::string detail = str(arguments, "detail");
         if ((operation != "status" && operation != "restart") || (detail != "summary" && detail != "full"))
@@ -4891,11 +6420,25 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
         if (!directory && operation == "files") {
             const auto config = configuration(*scope, context, cancelled);
             J::Array files;
-            if (config) files.push_back(J::Object{{"path", shown_path(*scope)}, {"root", utf8(scope->root.wstring())}, {"language_id", document_language_id(*config, scope->path)}});
+            if (config) files.push_back(J::Object{{"path", shown_path(*scope)}, {"root", utf8(path_text(scope->root))}, {"language_id", document_language_id(*config, scope->path)}});
             return J::Object{{"results", std::move(files)}, {"backend", "lsp"}};
         }
         if (!directory) {
-            const auto config = configuration(*scope, context, cancelled);
+            // A syntax outline needs no language server: the bundled tree-sitter parser answers for the languages it
+            // supports. Doing it before configuration() means an outline never waits for a cold index (#105) and never
+            // pays a server start or round trip (#106). A parse that declines falls through to the server path below.
+            if (syntax_request(operation, arguments) && cpp_outline_supported(language_extension(scope->path))) {
+                Config syntactic;
+                syntactic.root = scope->root;
+                syntactic.language = "cpp";
+                syntactic.server = "tree-sitter";
+                syntactic.key = "tree-sitter\n" + utf8(path_text(scope->root));
+                const SourceText source = read_source_text(context, path);
+                if (auto found = cpp_symbols(syntactic, source, control))
+                    return query_file(operation, arguments, source, syntactic, context, control, synchronized,
+                                      false, &*found);
+            }
+            const auto config = configuration(*scope, context, cancelled, !syntax_request(operation, arguments));
             if (!config) server_fail(missing_server_message(*scope));
             const SourceText source = read_source_text(context, path);
             return query_file(operation, arguments, source, *config, context, control, synchronized);
@@ -4904,11 +6447,11 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
     if (operation != "symbols" && operation != "overview" && operation != "files" && operation != "status" && operation != "restart")
         fail("this navigation operation requires a file path");
     auto below = [](const fs::path& child, const fs::path& parent) {
-        std::wstring prefix = parent.wstring();
-        if (!prefix.ends_with(L"\\") && !prefix.ends_with(L"/")) prefix += L"\\";
-        const std::wstring candidate = child.wstring();
+        std::wstring prefix = path_text(parent);
+        if (prefix.empty() || prefix.back() != path_separator) prefix += path_separator;
+        const std::wstring candidate = path_text(child);
         return candidate.size() >= prefix.size() &&
-            CompareStringOrdinal(candidate.data(), static_cast<int>(prefix.size()), prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+            path_prefix(candidate, prefix);
     };
     J::Array results, warming_details;
     // Files of one server or project repeat the same warming state; keep one entry per distinct state.
@@ -4918,8 +6461,11 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
     bool any_server = false, partial = false;
     // Folder symbol searches: how many files the symbol index answered, and why the walk stopped early, if it did.
     bool folder_cut = false;
-    size_t from_index = 0, reads_skipped = 0;
+    size_t from_index = 0, reads_skipped = 0, syntax_files = 0;
+    bool used_lsp = false;
     std::string coverage_note;
+    std::set<std::string> unavailable_sessions;
+    std::string first_server_error;
     // Workspace profile: files a folder symbol walk left out, by role (indexed by FileRole) and by top folder.
     std::array<size_t, 4> skipped_by_role{};
     std::map<std::string, size_t> skipped_areas;
@@ -4943,7 +6489,10 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
     for (const auto& item : wanted_patterns) {
         std::string_view leaf = item;
         if (const size_t slash = leaf.rfind('/'); slash != std::string_view::npos) leaf.remove_prefix(slash + 1);
-        if (const size_t cut = leaf.find_first_of("#[<("); cut != std::string_view::npos) leaf = leaf.substr(0, cut);
+        if (const size_t cut = leaf.find_first_of("#[("); cut != std::string_view::npos) leaf = leaf.substr(0, cut);
+        // Class::Method: the leaf is the member (NamePathMatcher splits '::' like '/').
+        if (const size_t scope = leaf.rfind("::"); scope != std::string_view::npos) leaf.remove_prefix(scope + 2);
+        if (const size_t cut = leaf.find('<'); cut != std::string_view::npos) leaf = leaf.substr(0, cut);
         wanted_leaves.emplace_back(leaf);
     }
     const auto worth_reading = [&](const std::vector<std::string>& names) {
@@ -4959,16 +6508,17 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
     for (const auto& root : context.allowed_roots) {
         const fs::path absolute = fs::absolute(root).lexically_normal();
         if (scope && !below(scope->path, absolute) && !below(absolute, scope->path) &&
-            PathLess{}(scope->path.wstring(), absolute.wstring()) != PathLess{}(absolute.wstring(), scope->path.wstring())) continue;
+            PathLess{}(path_text(scope->path), path_text(absolute)) != PathLess{}(path_text(absolute), path_text(scope->path))) continue;
         // Status reports the last prepared C++ setup without configuring it.
         const auto config_started = Clock::now();
-        const auto configured = configs(absolute, context, cancelled, operation != "status");
+        const auto configured = configs(absolute, context, cancelled,
+            operation != "status" && !syntax_request(operation, arguments));
         if (operation == "status") {
             const auto log_delay = [&](const std::string& action, const Clock::time_point began) {
                 const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count();
                 if (ms >= 500) index_log(false, "LSP status " + action + " took " + std::to_string(ms) + " ms");
             };
-            const std::string root_name = utf8(absolute.wstring());
+            const std::string root_name = utf8(path_text(absolute));
             log_delay("configuration for " + root_name, config_started);
             for (const auto& config : configured) {
                 const auto scan_started = Clock::now();
@@ -5023,17 +6573,17 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
         const fs::path walk = scoped ? scope->path : absolute;
         std::function<bool(const std::string&, bool)> in_scope;
         if (scoped) {
-            const std::string scope_relative = lower(utf8(scope->path.lexically_relative(absolute).generic_wstring()));
+            const std::string scope_relative = path_case(utf8(generic_path_text(scope->path.lexically_relative(absolute))));
             in_scope = [scope_relative](const std::string& child, bool folder) {
-                const std::string name = lower(child);
+                const std::string name = path_case(child);
                 if (name == scope_relative || name.starts_with(scope_relative + "/")) return true;
                 return folder && scope_relative.starts_with(name + "/");
             };
         }
-        const auto paths = source_paths(context, utf8(absolute.wstring()), extensions, control.deadline, cancelled, in_scope);
-        // A folder query asks a server about each file in turn; the log shows its size, slow files and where it stopped.
+        const auto paths = source_paths(context, utf8(path_text(absolute)), extensions, control.deadline, cancelled, in_scope);
+        // Folder C++ outline misses use bounded documentSymbol batches; semantic queries retain their single-file path.
         const auto folder_started = Clock::now();
-        const std::string folder_name = utf8(walk.wstring());
+        const std::string folder_name = utf8(path_text(walk));
         if (operation != "files")
             index_log(false, "folder " + operation + " over " + folder_name + ": " + std::to_string(paths.size()) +
                              " source files");
@@ -5044,17 +6594,18 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
         std::vector<FileRole> roles(paths.size(), FileRole::source);
         bool profile_filter = false;
         // The meaning index lists its files with source_only, so it embeds no data, generated or vendored file.
-        const bool profile_walk = symbol_walk || (operation == "files" && flag(arguments, "source_only"));
+        const bool source_only = operation == "files" && flag(arguments, "source_only");
+        const bool profile_walk = symbol_walk || source_only;
         if (profile_walk) {
             // Layer 3 build evidence, asked of the file system once per folder and file name in this walk.
             const FolderProbe probe = file_system_probe(absolute);
             size_t source_files = 0;
             for (size_t i = 0; i < paths.size(); ++i) {
-                const fs::path native(wide(paths[i]));
+                const fs::path native = native_path(paths[i]);
                 roles[i] = file_path_role(absolute, native, language_extension(native), &probe);
                 if (roles[i] == FileRole::source) ++source_files;
             }
-            profile_filter = source_files > 0;
+            profile_filter = source_only || source_files > 0;
         }
         // Symbol searches stop at 90% of the request's time and answer with what they have, marked partial: every
         // outline fetched so far stays in the symbol index, so a repeated call goes further instead of starting over.
@@ -5063,6 +6614,220 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
         // Server configuration depends only on a file's folder and extension (project_profile looks upward from the
         // folder), so it is resolved once per folder and extension instead of once per file.
         std::map<std::string, std::optional<Config>> profiles;
+        struct FolderOutline {
+            SourceText source;
+            Config config;
+            std::string file, stamp, index_key;
+            std::optional<std::vector<Symbol>> cached;
+            bool syntax = false;
+            std::exception_ptr error;
+            Clock::time_point started;
+            int64_t read_us = 0, cache_us = 0, syntax_us = 0;
+        };
+        const size_t outline_window = std::max<size_t>(std::thread::hardware_concurrency(), 4);
+        std::vector<FolderOutline> pending;
+        const auto consume = [&](FolderOutline& item) {
+            const auto& source = item.source;
+            const auto* config = &item.config;
+            const auto& file = item.file;
+            const auto& stamp = item.stamp;
+            const auto& index_key = item.index_key;
+            const auto& cached = item.cached;
+            if (!cached && unavailable_sessions.contains(config->key)) return true;
+            J::Object per_file = arguments.object();
+            per_file["path"] = file;
+            const auto render_started = Clock::now();
+            J response;
+            try {
+                // A single slow server call must not consume the response's reserved time.
+                // Cached replies render inside the reserved final 10%, even after a batch reaches soft_stop.
+                const Control file_control{cached ? control.deadline : (symbol_walk ? soft_stop : control.deadline), cancelled};
+                if (item.error) std::rethrow_exception(item.error);
+                response = query_file(operation, per_file, source, *config, context, file_control, synchronized, true,
+                                      cached ? &*cached : nullptr, item.syntax);
+            } catch (const LspTimeoutFailure&) {
+                if (!symbol_walk || Clock::now() < soft_stop || (cancelled && cancelled->load())) throw;
+                folder_cut = true;
+                coverage_note = "the walk stopped while reading " + file + " after attempting " +
+                    std::to_string(scanned.size()) + " of " + std::to_string(paths.size()) +
+                    " files; results are incomplete. Repeat the call or narrow relative_path";
+                index_log(true, "folder " + operation + ": " + coverage_note);
+                return false;
+            } catch (const IndexWarmingFailure& e) {
+                const std::string reason = str(e.details, "reason");
+                if (!symbol_walk || Clock::now() < soft_stop - std::chrono::seconds(2) ||
+                    (cancelled && cancelled->load()) ||
+                    (reason != "index_in_progress" && reason != "server_start_timeout")) throw;
+                folder_cut = true;
+                coverage_note = "the walk stopped while waiting for " + config->server + " at " + file +
+                    "; results are incomplete. Repeat the call or narrow relative_path";
+                index_log(true, "folder " + operation + ": " + coverage_note);
+                return false;
+            } catch (const ServerUnavailable& e) {
+                control.check();
+                // A partial search cannot verify a required match or uniqueness.
+                if (!symbol_walk || flag(arguments, "require_unique") || flag(arguments, "require_match")) throw;
+                unavailable_sessions.insert(config->key);
+                if (first_server_error.empty()) first_server_error = e.what();
+                index_log(true, "folder " + operation + " skipped " + file + " and remaining files for this session: " + e.what());
+                return true;
+            } catch (const PositionMismatch& e) {
+                // One file whose server positions do not fit its text must not end a folder walk.
+                if (unanswered.size() < 5) unanswered.push_back(utf8(path_text(source.path)) + " (" + config->server + ")");
+                ++unanswered_count;
+                if (unanswered_reason.empty()) unanswered_reason = e.what();
+                index_log(true, "folder " + operation + " over " + folder_name + " left out " +
+                                utf8(path_text(source.path)) + " (" + config->server + "): " + e.what());
+                return true;
+            } catch (const std::exception& e) {
+                index_log(true, "folder " + operation + " over " + folder_name + " stopped at " +
+                                utf8(path_text(source.path)) + " (" + config->server + ", " +
+                                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    Clock::now() - folder_started).count()) + " ms in): " + e.what());
+                throw;
+            }
+            if (str(response, "backend") == "tree-sitter") ++syntax_files;
+            else used_lsp = true;
+            if (!stamp.empty()) symbol_index().attach_stamp(index_key, source.sha256, stamp);
+            const auto render_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - render_started).count();
+            if (const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - item.started).count();
+                took >= 2000)
+                index_log(false, "slow folder " + operation + ": elapsed_ms=" + std::to_string(took) +
+                    " (includes batch queue/wait), read_us=" + std::to_string(item.read_us) +
+                    " cache_us=" + std::to_string(item.cache_us) + " syntax_us=" + std::to_string(item.syntax_us) +
+                    " query_render_us=" + std::to_string(render_us) + " backend=" + str(response, "backend") +
+                    " for " + utf8(path_text(source.path)));
+            if (const J* flag_value = response.get("partial"); flag_value && flag_value->boolean()) {
+                partial = true;
+                if (const J* details = response.get("index_warming")) {
+                    const auto [group, inserted] = warming_index.emplace(details->dump(), warming_details.size());
+                    if (inserted) {
+                        J::Object entry = details->object();
+                        entry["paths"] = J::Array{};
+                        warming_details.emplace_back(std::move(entry));
+                        warming_counts.push_back(0);
+                    }
+                    auto& paths = std::get<J::Array>(std::get<J::Object>(warming_details[group->second].value)["paths"].value);
+                    if (paths.size() < 5) paths.emplace_back(shown_path(source));
+                    ++warming_counts[group->second];
+                }
+            }
+            for (const auto& symbol : response.get("results")->array()) {
+                J::Object item = symbol.object();
+                item.emplace("root", utf8(path_text(absolute)));
+                results.push_back(std::move(item));
+            }
+            return true;
+        };
+        const auto flush = [&]() {
+            std::map<std::string, std::vector<FolderOutline*>> groups;
+            for (auto& item : pending)
+                if (!item.cached && !item.error) groups[item.config.key].push_back(&item);
+            for (auto& [key, group] : groups) {
+                const auto batch_started = Clock::now();
+                auto phase_started = batch_started;
+                const auto lap_us = [&]() {
+                    const auto now = Clock::now();
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - phase_started).count();
+                    phase_started = now;
+                    return elapsed;
+                };
+                int64_t setup_us = 0, cache_us = 0, lock_us = 0, start_us = 0, sync_us = 0, ready_us = 0, rpc_us = 0, flatten_us = 0;
+                size_t misses = 0;
+                std::string phase = "setup", failure;
+                const Control batch_control{soft_stop, cancelled};
+                try {
+                    batch_control.check();
+                    const auto prepared = configuration(group.front()->source, context, cancelled);
+                    if (!prepared) server_fail(missing_server_message(group.front()->source));
+                    setup_us = lap_us();
+                    phase = "cache";
+                    std::vector<FolderOutline*> uncached;
+                    for (auto* item : group) {
+                        batch_control.check();
+                        item->config = *prepared;
+                        item->syntax = false;
+                        item->index_key = symbol_index_key(*prepared, item->source.path);
+                        item->cached = symbol_index().find(item->index_key, item->source.sha256);
+                        if (item->cached) ++from_index;
+                        else uncached.push_back(item);
+                    }
+                    cache_us = lap_us();
+                    misses = uncached.size();
+                    phase = "lock";
+                    if (!uncached.empty() && !unavailable_sessions.contains(prepared->key)) {
+                        auto session = session_for(*prepared);
+                        std::unique_lock<std::timed_mutex> lock(session->mutex, std::defer_lock);
+                        while (!lock.try_lock_for(std::chrono::milliseconds(10))) batch_control.check();
+                        lock_us = lap_us();
+                        phase = "start";
+                        bool reusable = false;
+                        try {
+                            const bool first = !synchronized.contains(prepared->key);
+                            session->start(batch_control, &context, &uncached.front()->source, false, true);
+                            start_us = lap_us();
+                            phase = "sync";
+                            if (first) session->synchronize(&uncached.front()->source, context, batch_control);
+                            session->service_pending(batch_control);
+                            sync_us = lap_us();
+                            phase = "ready";
+                            // clangd documentSymbol waits for this file's AST, not the workspace index.
+                            // Other servers keep their existing readiness requirement.
+                            if (first && !(prepared->bundled && prepared->server == "clangd"))
+                                session->wait_indexed(batch_control, &uncached.front()->source);
+                            synchronized.insert(prepared->key);
+                            ready_us = lap_us();
+                            phase = "rpc";
+                            reusable = true;
+                            std::vector<SourceText> batch;
+                            batch.reserve(uncached.size());
+                            for (const auto* item : uncached) batch.push_back(item->source);
+                            std::vector<J> raw;
+                            std::vector<std::string> failed;
+                            const auto accept = [&](size_t i, const J& answer, const std::string& error) {
+                                const auto began = Clock::now();
+                                auto& item = *uncached[i];
+                                try {
+                                    if (!error.empty()) throw LspFailure(error);
+                                    std::vector<Symbol> found;
+                                    flatten(answer, "", 0, found, prepared->language, wide(item.source.text), batch_control);
+                                    // Keep completed replies even when a later file hits the batch deadline.
+                                    if (!found.empty() || session->ever_ready())
+                                        symbol_index().store(item.index_key, item.source.sha256, found);
+                                    item.cached = std::move(found);
+                                } catch (const PositionMismatch&) {
+                                    item.error = std::current_exception();
+                                } catch (const LspFailure&) {
+                                    item.error = std::current_exception();
+                                }
+                                flatten_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                    Clock::now() - began).count();
+                            };
+                            session->outline_batch(batch, outline_window, raw, failed, batch_control, accept);
+                            rpc_us = lap_us() - flatten_us;
+                        } catch (...) {
+                            if (!reusable || (cancelled && cancelled->load()) || Clock::now() >= soft_stop)
+                                session->stop();
+                            throw;
+                        }
+                    }
+                } catch (...) {
+                    failure = " failed_phase=" + phase + " failed_phase_us=" + std::to_string(lap_us());
+                    // Deliver errors in source order through the folder's existing error/partial-result handling.
+                    for (auto* item : group) if (!item->cached && !item->error) item->error = std::current_exception();
+                }
+                index_log(false, "folder outline batch: files=" + std::to_string(group.size()) +
+                    " misses=" + std::to_string(misses) + " elapsed_us=" +
+                    std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - batch_started).count()) +
+                    " setup_us=" + std::to_string(setup_us) + " cache_us=" + std::to_string(cache_us) +
+                    " lock_us=" + std::to_string(lock_us) + " start_us=" + std::to_string(start_us) +
+                    " sync_us=" + std::to_string(sync_us) + " ready_us=" + std::to_string(ready_us) +
+                    " open_rpc_close_us=" + std::to_string(rpc_us) + " flatten_us=" + std::to_string(flatten_us) + failure);
+            }
+            for (auto& item : pending) if (!consume(item)) { pending.clear(); return false; }
+            pending.clear();
+            return true;
+        };
         for (const auto& file : paths) {
             if (symbol_walk && Clock::now() >= soft_stop) {
                 folder_cut = true;
@@ -5093,12 +6858,12 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
                 throw;
             }
             if (scope && !below(source.path, scope->path) &&
-                (PathLess{}(source.path.wstring(), scope->path.wstring()) || PathLess{}(scope->path.wstring(), source.path.wstring()))) continue;
-            if (!scanned.insert(source.path.wstring()).second) continue;
+                (PathLess{}(path_text(source.path), path_text(scope->path)) || PathLess{}(path_text(scope->path), path_text(source.path)))) continue;
+            if (!scanned.insert(path_text(source.path)).second) continue;
             if (profile_filter) {
                 FileRole role = roles[static_cast<size_t>(&file - paths.data())];
                 if (role == FileRole::source && language_kind(language_extension(source.path)) == LanguageKind::programming) {
-                    const std::string role_key = lower(utf8(source.path.wstring()));
+                    const std::string role_key = path_key(source.path);
                     const std::string role_stamp = file_stamp(source.path);
                     if (const auto known = role_stamp.empty() ? std::nullopt : role_cache().find(role_key, role_stamp))
                         role = *known;
@@ -5111,111 +6876,71 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
                 }
                 if (role != FileRole::source) {
                     ++skipped_by_role[static_cast<size_t>(role)];
-                    const std::wstring below_walk = source.path.lexically_relative(walk).generic_wstring();
+                    const std::wstring below_walk = generic_path_text(source.path.lexically_relative(walk));
                     const size_t slash = below_walk.find(L'/');
                     ++skipped_areas[slash == std::wstring::npos ? std::string(".") : utf8(below_walk.substr(0, slash))];
                     continue;
                 }
             }
-            const std::string profile_key = lower(utf8(source.path.parent_path().wstring())) + "|" +
+            const std::string profile_key = path_key(source.path.parent_path()) + "|" +
                                             language_extension(source.path);
             auto profile = profiles.find(profile_key);
-            if (profile == profiles.end()) profile = profiles.emplace(profile_key, configuration(source, context, cancelled)).first;
+            if (profile == profiles.end()) profile = profiles.emplace(profile_key,
+                configuration(source, context, cancelled, !syntax_request(operation, arguments))).first;
             const std::optional<Config>& config = profile->second;
             if (!config || path_excluded(*config, source.path)) continue;
             if (operation == "files") {
-                results.push_back(J::Object{{"path", shown_path(source)}, {"root", utf8(source.root.wstring())}, {"language_id", document_language_id(*config, source.path)}});
+                results.push_back(J::Object{{"path", shown_path(source)}, {"root", utf8(path_text(source.root))}, {"language_id", document_language_id(*config, source.path)}});
                 continue;
             }
-            J::Object per_file = arguments.object();
-            per_file["path"] = file;
             const auto file_started = Clock::now();
             // The symbol index answers unchanged files without the server; hover info still needs it.
             const bool indexable = symbol_walk && !config->managed_projects && !flag(arguments, "include_info") &&
                                    !flag(arguments, "require_unique") && !flag(arguments, "require_match");
-            const std::string index_key = indexable ? symbol_index_key(*config, source.path) : std::string();
+            const bool syntax = indexable && cpp_syntax(*config, source);
+            const std::string index_key = !indexable ? std::string() :
+                syntax ? syntax_index_key(*config, source.path) : symbol_index_key(*config, source.path);
             // The stamp is taken before the read, so a change during the read can only cause a later re-read.
             const std::string stamp = indexable ? file_stamp(source.path) : std::string();
             if (!stamp.empty())
                 if (const auto names = symbol_index().names_stamped(index_key, stamp); names && !worth_reading(*names)) {
                     ++from_index;
                     ++reads_skipped;
+                    if (syntax) ++syntax_files;
+                    else used_lsp = true;
                     continue;
                 }
+            const auto read_started = Clock::now();
             try { source = read_source_text(context, file); }
             catch (const std::exception& e) {
                 // Same rule as Session::synchronize: legacy-encoded files stay out of LSP results.
                 if (std::string(e.what()).ends_with(" is not valid Unicode source text")) continue;
                 throw;
             }
+            const auto read_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - read_started).count();
+            const auto cache_started = Clock::now();
             std::optional<std::vector<Symbol>> cached;
             if (indexable) cached = symbol_index().find(index_key, source.sha256);
             if (cached) ++from_index;
-            J response;
-            try {
-                // A single slow server call must not consume the response's reserved time.
-                const Control file_control{symbol_walk ? soft_stop : control.deadline, cancelled};
-                response = query_file(operation, per_file, source, *config, context, file_control, synchronized, true,
-                                      cached ? &*cached : nullptr);
-            } catch (const LspTimeoutFailure&) {
-                if (!symbol_walk || Clock::now() < soft_stop || (cancelled && cancelled->load())) throw;
-                folder_cut = true;
-                coverage_note = "the walk stopped while reading " + file + " after attempting " +
-                    std::to_string(scanned.size()) + " of " + std::to_string(paths.size()) +
-                    " files; results are incomplete. Repeat the call or narrow relative_path";
-                index_log(true, "folder " + operation + ": " + coverage_note);
-                break;
-            } catch (const IndexWarmingFailure& e) {
-                const std::string reason = str(e.details, "reason");
-                if (!symbol_walk || Clock::now() < soft_stop - std::chrono::seconds(2) ||
-                    (cancelled && cancelled->load()) ||
-                    (reason != "index_in_progress" && reason != "server_start_timeout")) throw;
-                folder_cut = true;
-                coverage_note = "the walk stopped while waiting for " + config->server + " at " + file +
-                    "; results are incomplete. Repeat the call or narrow relative_path";
-                index_log(true, "folder " + operation + ": " + coverage_note);
-                break;
-            } catch (const PositionMismatch& e) {
-                // One file whose server positions do not fit its text must not end a folder walk.
-                if (unanswered.size() < 5) unanswered.push_back(utf8(source.path.wstring()) + " (" + config->server + ")");
-                ++unanswered_count;
-                if (unanswered_reason.empty()) unanswered_reason = e.what();
-                index_log(true, "folder " + operation + " over " + folder_name + " left out " +
-                                utf8(source.path.wstring()) + " (" + config->server + "): " + e.what());
-                continue;
-            } catch (const std::exception& e) {
-                index_log(true, "folder " + operation + " over " + folder_name + " stopped at " +
-                                utf8(source.path.wstring()) + " (" + config->server + ", " +
-                                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    Clock::now() - folder_started).count()) + " ms in): " + e.what());
-                throw;
-            }
-            if (!stamp.empty()) symbol_index().attach_stamp(index_key, source.sha256, stamp);
-            if (const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - file_started).count();
-                took >= 2000)
-                index_log(false, "slow folder " + operation + ": " + config->server + " took " + std::to_string(took) +
-                                 " ms for " + utf8(source.path.wstring()));
-            if (const J* flag_value = response.get("partial"); flag_value && flag_value->boolean()) {
-                partial = true;
-                if (const J* details = response.get("index_warming")) {
-                    const auto [group, inserted] = warming_index.emplace(details->dump(), warming_details.size());
-                    if (inserted) {
-                        J::Object entry = details->object();
-                        entry["paths"] = J::Array{};
-                        warming_details.emplace_back(std::move(entry));
-                        warming_counts.push_back(0);
-                    }
-                    auto& paths = std::get<J::Array>(std::get<J::Object>(warming_details[group->second].value)["paths"].value);
-                    if (paths.size() < 5) paths.emplace_back(shown_path(source));
-                    ++warming_counts[group->second];
-                }
-            }
-            for (const auto& symbol : response.get("results")->array()) {
-                J::Object item = symbol.object();
-                item.emplace("root", utf8(absolute.wstring()));
-                results.push_back(std::move(item));
+            const auto cache_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - cache_started).count();
+            FolderOutline item{std::move(source), *config, file, stamp, index_key, std::move(cached), syntax, {},
+                               file_started, read_us, cache_us};
+            if (syntax) {
+                const auto syntax_started = Clock::now();
+                try {
+                    const Control file_control{soft_stop, cancelled};
+                    if (!item.cached) item.cached = cpp_symbols(item.config, item.source, file_control);
+                } catch (...) { item.error = std::current_exception(); }
+                item.syntax_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - syntax_started).count();
+                pending.push_back(std::move(item));
+                if ((pending.size() >= outline_window || pending.back().error) && !flush()) break;
+            } else {
+                if (!flush() || !consume(item)) break;
             }
         }
+        // At soft_stop, flush only records already gathered: no new RPC can pass batch_control.check().
+        // Cached replies can still be rendered using the reserved final 10%.
+        (void)flush();
         if (operation != "files")
             index_log(false, "folder " + operation + " over " + folder_name + " done in " +
                              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -5226,9 +6951,18 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
         if (folder_cut) break;
     }
     if (operation == "symbols" || operation == "overview") symbol_index().save_if_due();
+    // Preserve the actual error when no backend supplied coverage.
+    if (!unavailable_sessions.empty() && !used_lsp && from_index == 0 && syntax_files == 0)
+        server_fail(first_server_error);
     // A scoped folder may hold no source files, but with no server at all an empty answer would hide the gap.
-    if (operation != "files" && operation != "status" && synchronized.empty() && from_index == 0 && (!scope || !any_server)) server_fail("no LSP source files found; install the bundled servers with tools/fetch_lsp.py, or add one to .shgrep/lsp.json. This semantic request has no fallback; for plain text matches make a separate search call with operation=text");
-    J::Object response{{"results", std::move(results)}, {"backend", "lsp"}};
+    if (operation != "files" && operation != "status" && synchronized.empty() && from_index == 0 && syntax_files == 0 && (!scope || !any_server)) server_fail("no LSP source files found; install the bundled servers with tools/fetch_lsp.py, or add one to .shgrep/lsp.json. This semantic request has no fallback; for plain text matches make a separate search call with operation=text");
+    J::Object response{{"results", std::move(results)}, {"backend", syntax_files ? (used_lsp ? "mixed" : "tree-sitter") : "lsp"}};
+    // Phase 0: every semantic answer says how exact it is. "semantic" comes from a language server's own model;
+    // "syntax" is a local parse. An agent must never take a guess for a compiler-grade fact, and a mixed reply must
+    // not hide which rows are which, so the precise count is reported alongside.
+    response.emplace("precision", used_lsp ? (syntax_files ? "mixed" : "semantic") : "syntax");
+    if (syntax_files) response.emplace("syntax_rows", static_cast<int64_t>(syntax_files));
+    if (syntax_files) response.emplace("syntax_outlines", static_cast<int64_t>(syntax_files));
     if ((operation == "status" || operation == "restart") && str(arguments, "detail", "summary") == "full") {
         J::Array capability_sets;
         std::map<std::string, uint64_t> known;
@@ -5245,8 +6979,14 @@ Json lsp_query(const std::string& operation, const Json& arguments, const Search
         if (!capability_sets.empty()) response.emplace("capability_sets", std::move(capability_sets));
     }
     if (operation == "symbols" || operation == "overview") {
-        response.emplace("partial", partial || folder_cut);
-        if (folder_cut) response.emplace("coverage_note", coverage_note);
+        if (!unavailable_sessions.empty()) {
+            if (!coverage_note.empty()) coverage_note += "; ";
+            coverage_note += std::to_string(unavailable_sessions.size()) +
+                " unavailable language-server session(s) skipped. First error: " + first_server_error +
+                ". Narrow relative_path to query a working language";
+        }
+        response.emplace("partial", partial || folder_cut || !unavailable_sessions.empty());
+        if (!coverage_note.empty()) response.emplace("coverage_note", coverage_note);
         // Say what the workspace profile left out and how to get it, so a skipped file is never a silent miss.
         if (const size_t skipped = skipped_by_role[1] + skipped_by_role[2] + skipped_by_role[3]) {
             J::Object counts;
@@ -5302,7 +7042,7 @@ Json lsp_outlines(const std::vector<std::string>& paths, const SearchContext& co
         try {
             sources[i] = read_source_text(context, paths[i]);
             if (!lsp_required(sources[i].path, sources[i].root)) { errors[i] = "not a language-server file"; continue; }
-            const auto config = configuration(sources[i], context, cancelled);
+            const auto config = configuration(sources[i], context, cancelled, !cpp_outline_supported(language_extension(sources[i].path)));
             if (!config || path_excluded(*config, sources[i].path)) { errors[i] = "no language server for this file"; continue; }
             groups.try_emplace(config->key, Group{*config, {}}).first->second.items.push_back(i);
         } catch (const LspFailure&) {
@@ -5333,14 +7073,35 @@ Json lsp_outlines(const std::vector<std::string>& paths, const SearchContext& co
         std::vector<size_t> pending;
         for (const size_t i : group.items) {
             control.check();
-            if (auto cached = symbol_index().find(symbol_index_key(group.config, sources[i].path), sources[i].sha256)) {
+            auto cached = cpp_symbols(group.config, sources[i], control);
+            const bool syntax = cached.has_value();
+            if (!cached) cached = symbol_index().find(symbol_index_key(group.config, sources[i].path), sources[i].sha256);
+            if (cached) {
                 J::Array rows;
                 rows.reserve(cached->size());
                 for (const auto& symbol : *cached) rows.push_back(symbol_json(symbol, sources[i], false, false));
-                outlines[i] = J::Object{{"results", std::move(rows)}};
+                outlines[i] = J::Object{{"results", std::move(rows)}, {"backend", syntax ? "tree-sitter" : "lsp"}};
+                if (syntax) std::get<J::Object>(outlines[i].value).emplace("syntax_only", true);
             } else pending.push_back(i);
         }
         if (pending.empty()) continue;
+        if (group.config.language == "cpp") {
+            const auto prepared = configuration(sources[pending.front()], context, cancelled);
+            if (!prepared) server_fail(missing_server_message(sources[pending.front()]));
+            group.config = *prepared;
+            std::vector<size_t> uncached;
+            for (const size_t i : pending) {
+                control.check();
+                if (auto cached = symbol_index().find(symbol_index_key(group.config, sources[i].path), sources[i].sha256)) {
+                    J::Array rows;
+                    rows.reserve(cached->size());
+                    for (const auto& symbol : *cached) rows.push_back(symbol_json(symbol, sources[i], false, false));
+                    outlines[i] = J::Object{{"results", std::move(rows)}, {"backend", "lsp"}};
+                } else uncached.push_back(i);
+            }
+            pending = std::move(uncached);
+            if (pending.empty()) continue;
+        }
         auto session = session_for(group.config);
         std::unique_lock<std::timed_mutex> lock(session->mutex, std::defer_lock);
         while (!lock.try_lock_for(std::chrono::milliseconds(10))) control.check();
@@ -5689,7 +7450,7 @@ std::string rename_leftovers(const std::string& old_name, const std::vector<Sour
         ".java", ".kt", ".kts", ".swift", ".m", ".mm", ".def", ".idl", ".cmake", ".txt", ".md", ".bat", ".ps1", ".psm1",
         ".sh"};
     std::map<std::wstring, const SourceChange*, PathLess> changed;
-    for (const auto& change : changes) changed.emplace(change.before.path.wstring(), &change);
+    for (const auto& change : changes) changed.emplace(path_text(change.before.path), &change);
     const auto word = [](unsigned char c) { return std::isalnum(c) || c == '_' || c >= 0x80; };
     // Exclude vendored trees; remaining text mentions can include comments, strings, and unrelated names.
     static const std::set<std::string> vendored{"libs", "third_party", "thirdparty", "3rdparty", "vendor",
@@ -5698,7 +7459,7 @@ std::string rename_leftovers(const std::string& old_name, const std::vector<Sour
     const auto vendored_path = [&](const std::string& path) {
         std::string relative = lower(path);
         for (const auto& root : context.allowed_roots) {
-            std::string prefix = lower(utf8(fs::absolute(root).lexically_normal().wstring()));
+            std::string prefix = path_key(fs::absolute(root).lexically_normal());
             if (!prefix.ends_with("\\")) prefix += "\\";
             if (relative.starts_with(prefix)) { relative.erase(0, prefix.size()); break; }
         }
@@ -5713,30 +7474,30 @@ std::string rename_leftovers(const std::string& old_name, const std::vector<Sour
         return false;
     };
     std::set<std::wstring, PathLess> edited_paths;
-    for (const auto& change : changes) edited_paths.insert(change.before.path.wstring());
+    for (const auto& change : changes) edited_paths.insert(path_text(change.before.path));
     std::vector<std::string> hits;
     size_t files = 0, total = 0, vendored_skipped = 0, unreadable = 0;
     bool partial = false;  // the deadline or an error ended the scan early
     try {
         std::vector<std::string> paths;
         for (const auto& root : context.allowed_roots) {
-            auto listed = source_paths(context, utf8(root.wstring()), kinds, control.deadline, control.cancelled);
+            auto listed = source_paths(context, utf8(path_text(root)), kinds, control.deadline, control.cancelled);
             paths.insert(paths.end(), listed.begin(), listed.end());
         }
-        for (const auto& change : changes) paths.push_back(utf8(change.before.path.wstring()));
+        for (const auto& change : changes) paths.push_back(utf8(path_text(change.before.path)));
         std::set<std::wstring, PathLess> scanned_paths;
         for (const auto& path : paths) {
             if (Clock::now() >= control.deadline) { partial = true; break; }
             // Vendored trees are skipped unless the rename itself edits the file.
-            if (!edited_paths.contains(fs::path(wide(path)).lexically_normal().wstring()) && vendored_path(path)) {
+            if (!edited_paths.contains(path_text(native_path(path).lexically_normal())) && vendored_path(path)) {
                 ++vendored_skipped;
                 continue;
             }
             SourceText text;
             try { text = read_source_text(context, path); }
             catch (const std::exception&) { ++unreadable; continue; }  // legacy-encoded, binary or too large
-            if (!scanned_paths.insert(text.path.wstring()).second) continue;
-            const auto edited = changed.find(text.path.wstring());
+            if (!scanned_paths.insert(path_text(text.path)).second) continue;
+            const auto edited = changed.find(path_text(text.path));
             if (edited != changed.end()) text.text = edited->second->after;
             bool counted = false;
             uint64_t line = 1;
@@ -5781,7 +7542,7 @@ std::string rename_leftovers(const std::string& old_name, const std::vector<Sour
 // After a multi-file write, before the watcher reports it, so the next request already sees the new bytes.
 void resync_written(Session& session, const std::vector<SourceChange>& changes, const SearchContext& context, const Control& control) {
     for (const auto& change : changes) {
-        try { session.pin(read_source_text(context, utf8(change.before.path.wstring())), control); }
+        try { session.pin(read_source_text(context, utf8(path_text(change.before.path))), control); }
         catch (const std::exception&) {}  // e.g. legacy-encoded now; the watcher's report closes it
     }
 }
@@ -5805,7 +7566,7 @@ std::vector<SourceChange> workspace_changes(Session& session, const J& edit, con
         const fs::path path = from_uri(id);
         if (path_excluded(config, path))
             fail("language server workspace edit targets ignored_paths; nothing written");
-        SourceText source = read_source_text(context, utf8(path.wstring()));
+        SourceText source = read_source_text(context, utf8(path_text(path)));
         if (require_synchronized && !session.has_document(source))
             fail("rename target changed or is not synchronized; nothing written, retry");
         const bool from_index = session.config.indexes_workspace && !session.is_open(source);
@@ -5816,7 +7577,7 @@ std::vector<SourceChange> workspace_changes(Session& session, const J& edit, con
             session.assert_current(source);
             if (versioned && version->integer() != session.document_version(source)) fail("stale workspace edit document version");
         }
-        auto [it, inserted] = entries.try_emplace(source.path.wstring(), Entry{source, {}, from_index});
+        auto [it, inserted] = entries.try_emplace(path_text(source.path), Entry{source, {}, from_index});
         if (!inserted && it->second.source.sha256 != source.sha256) fail("workspace edit source changed during planning");
         for (const auto& item : edits.array()) it->second.edits.push_back(item);
     };
@@ -5851,7 +7612,7 @@ std::vector<SourceChange> workspace_changes(Session& session, const J& edit, con
             const Range r = range(*extent);
             if (entry.from_index && !old_name.empty() &&
                 text.substr(offset(text, r.start), offset(text, r.end) - offset(text, r.start)) != wide(old_name))
-                fail("the language server's index is out of date for " + utf8(entry.source.path.wstring()) +
+                fail("the language server's index is out of date for " + utf8(path_text(entry.source.path)) +
                      "; nothing written, retry once it has caught up");
             const size_t start = offset(text, r.start), stop = offset(text, r.end);
             const std::string& inserted = replacement->string();
@@ -6814,20 +8575,20 @@ void safe_delete_contracts(Session& session, const SourceText& source, const Sym
     session.require("typeHierarchyProvider");
     session.require("documentSymbolProvider");
     const auto same_path = [](const fs::path& a, const fs::path& b) {
-        return !PathLess{}(a.wstring(), b.wstring()) && !PathLess{}(b.wstring(), a.wstring());
+        return !PathLess{}(path_text(a), path_text(b)) && !PathLess{}(path_text(b), path_text(a));
     };
     const auto load = [&](const std::string& id) -> SourceText {
         const fs::path path = from_uri(id);
         if (path_excluded(config, path)) fail("contract location is in ignored_paths");
-        SourceText target = read_source_text(context, utf8(path.wstring()));
+        SourceText target = read_source_text(context, utf8(path_text(path)));
         const auto target_config = configuration(target, context, control.cancelled);
         if (!target_config || target_config->key != config.key)
             fail("contract location is outside the active language server");
         session.use(target, control);
         session.assert_current(target);
-        if (const auto it = checked.find(target.path.wstring()); it != checked.end() && it->second != target.sha256)
+        if (const auto it = checked.find(path_text(target.path)); it != checked.end() && it->second != target.sha256)
             fail("contract file changed during safe_delete");
-        checked[target.path.wstring()] = target.sha256;
+        checked[path_text(target.path)] = target.sha256;
         return target;
     };
     const auto locations = [&](const J& raw, const char* kind) {
@@ -6880,13 +8641,12 @@ void safe_delete_contracts(Session& session, const SourceText& source, const Sym
     const auto inside_workspace = [&](const std::string& id) {
         if (!id.starts_with("file:")) return false;
         try {
-            const std::wstring candidate = from_uri(id).lexically_normal().wstring();
+            const std::wstring candidate = path_text(from_uri(id).lexically_normal());
             return std::any_of(context.allowed_roots.begin(), context.allowed_roots.end(), [&](const fs::path& root) {
-                std::wstring prefix = fs::absolute(root).lexically_normal().wstring();
-                if (!prefix.ends_with(L"\\")) prefix += L"\\";
+                std::wstring prefix = path_text(fs::absolute(root).lexically_normal());
+                if (prefix.empty() || prefix.back() != path_separator) prefix += path_separator;
                 return candidate.size() > prefix.size() &&
-                    CompareStringOrdinal(candidate.data(), static_cast<int>(prefix.size()), prefix.data(),
-                                         static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+                    path_prefix(candidate, prefix);
             });
         } catch (const std::exception&) { return false; }
     };
@@ -6913,7 +8673,7 @@ void safe_delete_contracts(Session& session, const SourceText& source, const Sym
     // Same-name members of one workspace supertype are contracts unless the server shows a sibling overload, not the
     // selected member, implements them. Returns false when this supertype was already checked.
     const auto check_supertype = [&](const SourceText& target, const std::vector<Symbol>& members, const Symbol& parent_symbol) {
-        if (!examined.insert(utf8(target.path.lexically_normal().wstring()) + "\n" + parent_symbol.name_path).second) return false;
+        if (!examined.insert(utf8(path_text(target.path.lexically_normal())) + "\n" + parent_symbol.name_path).second) return false;
         const std::string prefix = parent_symbol.name_path + "/";
         for (const auto& member : members) {
             control.check();
@@ -7009,7 +8769,7 @@ void safe_delete_contracts(Session& session, const SourceText& source, const Sym
         if (at >= 256) fail("base types exceed the contract-check limit");
         const SourceText file = types[at].first;
         const Symbol type = types[at].second;
-        if (!walked.insert(utf8(file.path.lexically_normal().wstring()) + "\n" + type.name_path).second) continue;
+        if (!walked.insert(utf8(path_text(file.path.lexically_normal())) + "\n" + type.name_path).second) continue;
         const std::wstring text = wide(file.text);
         const size_t limit = offset(text, type.extent.end);
         const auto word_at = [&](size_t p, std::wstring_view word) {
@@ -7084,6 +8844,7 @@ void safe_delete_contracts(Session& session, const SourceText& source, const Sym
 
 Json lsp_edit(const Json& arguments, const SearchContext& context,
               const std::shared_ptr<std::atomic_bool>& cancelled) {
+    LatencyTrace latency("LSP edit");
     if (context.read_only) fail("edit_file is disabled: --read-only");
     const int64_t timeout = number(arguments, "timeout_ms", 180000);
     if (timeout < 1 || timeout > 300000) fail("timeout_ms must be 1-300000");
@@ -7095,19 +8856,36 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
         if (source.sha256 != lower(expected->string())) fail("expected_sha256 does not match current file");
     if (const J* expected = arguments.get("expected_mtime"))
         if (source.mtime != expected->string()) fail("expected_mtime does not match current file");
+    // PERF: a literal needle absent from the whole file is in none of its symbols. Refused here, before the language
+    //   server starts and loads the project (4.9-13.4 s per refused edit measured), with the message the full check gives.
+    if (const std::string requested = str(arguments, "operation", "symbol");
+        (requested == "replace_in_symbol" || requested == "replace_outside_symbols") && literal_needle_absent(source, arguments))
+        fail(requested == "replace_in_symbol" ? "no occurrences inside the selected symbol; nothing written"
+                                              : "no occurrences outside protected symbols; nothing written");
     const auto config = configuration(source, context, cancelled);
     if (!config) server_fail(missing_server_message(source));
     auto session = session_for(*config);
+    latency.mark("load snapshot and configuration");
     auto lock = acquire(*session, control);
+    latency.mark("wait for language-server lock");
     bool reusable = false;
     try {
         const std::string planned_operation = str(arguments, "operation", "symbol");
         const bool needs_reverse_closure = planned_operation == "rename" || planned_operation == "safe_delete";
+        // SAFETY: rename and safe_delete rewrite every reference in the workspace from the server's project index. With the
+        //   index off the server knows only the files it has opened, so it would rewrite a subset and report success;
+        //   refuse and name the setting instead of writing half a rename.
+        if (needs_reverse_closure && config->on_demand)
+            fail(planned_operation + " rewrites every reference in the workspace, and that needs the server's project index; "
+                 "set \"index\": \"workspace\" in .shgrep/lsp.json (or SHGREP_LSP_INDEX=workspace) and retry; nothing written");
+        const bool document_edit = !needs_reverse_closure && config->bundled && !config->managed_projects;
         session->start(control, &context, &source, needs_reverse_closure, false, needs_reverse_closure);
+        latency.mark("start language server or load project");
         if (session->project_syntax_only())
             throw SymbolLookupFailure("the source project is unavailable; semantic writes are blocked",
                 J::Object{{"code", "project_loading"}, {"reason", "project_not_loaded"}, {"project_loading", session->managed_project_status()}});
-        session->synchronize(&source, context, control);
+        if (document_edit) session->use(source, control);
+        else session->synchronize(&source, context, control);
         // SAFETY (F10): rename and safe_delete need every reference; with loose scripts cut short they would miss some.
         if (needs_reverse_closure && !session->open_loose_scripts(source, context, control))
             fail("this package has more than " + std::to_string(Session::kLooseScripts) + " scripts and no "
@@ -7115,8 +8893,10 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
                  " was refused and nothing was written. Fix: add a jsconfig.json at the package root");
         session->service_pending(control);
         session->assert_current(source);
+        latency.mark("synchronize source");
         reusable = true;
-        session->wait_indexed(control, &source);
+        if (!document_edit) session->wait_indexed(control, &source);
+        latency.mark("workspace index wait");
         std::string operation = str(arguments, "operation", "symbol");
         if (operation == "auto") operation = "symbol";
         const std::string name = str(arguments, "name_path");
@@ -7130,7 +8910,9 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
                     if (arguments.get(key)) fail(std::string(key) + " is not valid for outside-symbol insertion");
             } else if (arguments.get("new_text")) fail("replace_outside_symbols uses repl, not new_text");
         }
-        const auto found = (outside || !name.empty()) ? symbols(*session, source, control) : std::vector<Symbol>{};
+        const auto found = (outside || !name.empty()) ? symbols(*session, source, control, document_edit)
+                                                     : std::vector<Symbol>{};
+        latency.mark("get document symbols");
         const Symbol* selected = name.empty() ? nullptr : &unique(*session, source, found, name);
         Position at;
         if (outside) {
@@ -7179,7 +8961,7 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
                     const fs::path path = from_uri(id);
                     if (path_excluded(*config, path))
                         fail("language server workspace edit targets ignored_paths; nothing written");
-                    const SourceText current = read_source_text(context, utf8(path.wstring()));
+                    const SourceText current = read_source_text(context, utf8(path_text(path)));
                     if (session->has_document(current)) continue;
                     session->pin(current, control);
                     synchronized_targets = true;
@@ -7219,11 +9001,11 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
                             control.check();
                             const fs::path target_path = from_uri(str(reference, "uri"));
                             if (path_excluded(*config, target_path)) fail("ignored_paths may contain references");
-                            const SourceText target = read_source_text(context, utf8(target_path.wstring()));
+                            const SourceText target = read_source_text(context, utf8(path_text(target_path)));
                             const J* extent = reference.get("range"); if (!extent) fail("reference has no range");
                             const Range r = range(*extent);
-                            const bool same = !PathLess{}(target.path.wstring(), source.path.wstring()) &&
-                                              !PathLess{}(source.path.wstring(), target.path.wstring());
+                            const bool same = !PathLess{}(path_text(target.path), path_text(source.path)) &&
+                                              !PathLess{}(path_text(source.path), path_text(target.path));
                             if (!same || r.start < selected->extent.start || selected->extent.end < r.end)
                                 delete_blockers += "reference: " + shown_path(target) + ":" +
                                     std::to_string(r.start.line + 1) + ":" + std::to_string(r.start.column + 1) + "\n";
@@ -7318,7 +9100,7 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
             str(arguments, "mode", "literal") == "literal")
             for (auto& change : changes) change.anchored = true;
         control.check();
-        const auto current = read_source_text(context, utf8(source.path.wstring()));
+        const auto current = read_source_text(context, utf8(path_text(source.path)));
         if (current.sha256 != source.sha256 || (arguments.get("expected_mtime") && current.mtime != source.mtime))
             fail("source changed during refactoring; retry");
         for (const auto& [path, digest] : contract_snapshots) {
@@ -7326,7 +9108,9 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
             if (read_source_text(context, utf8(path)).sha256 != digest)
                 fail("contract or reference file changed during safe_delete; retry");
         }
+        latency.mark("plan and validate changes");
         J result = apply_source_changes(changes, arguments, context, cancelled);
+        latency.mark("apply and render changes");
         if (flag(arguments, "dry_run") &&
             (operation == "replace_in_symbol" || operation == "replace_outside_symbols") &&
             str(arguments, "mode", "literal") == "literal" &&
@@ -7340,7 +9124,8 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
                 delete_blockers + object.at("text").string();
             object["safe_delete_blocked"] = true;
         }
-        if (config->indexes_workspace) resync_written(*session, changes, context, control);
+        if (!document_edit && config->indexes_workspace && !flag(arguments, "dry_run"))
+            resync_written(*session, changes, context, control);
         if (!leftovers.empty()) {
             auto& text = std::get<J::Object>(result.value)["text"];
             text = text.string() + leftovers;
@@ -7381,16 +9166,15 @@ Json lsp_move(const Json& arguments, const SearchContext& context,
     // Paths equal but for letter case name the same entry on Windows: a case-only rename of the last component (#95).
     // It moves like any other path (auto/refactor still ask the server for import edits naming the new spelling); its
     // destination "exists" only as the source itself, so it needs no overwrite.
-    const bool case_only = !PathLess{}(source.path.wstring(), destination.path.wstring()) &&
-                           !PathLess{}(destination.path.wstring(), source.path.wstring());
-    if (case_only && source.path.wstring() == destination.path.wstring()) fail("source and destination are the same path");
-    if (case_only && source.path.parent_path().wstring() != destination.path.parent_path().wstring())
+    const bool case_only = !PathLess{}(path_text(source.path), path_text(destination.path)) &&
+                           !PathLess{}(path_text(destination.path), path_text(source.path));
+    if (case_only && path_text(source.path) == path_text(destination.path)) fail("source and destination are the same path");
+    if (case_only && path_text(source.path.parent_path()) != path_text(destination.path.parent_path()))
         fail("only the last path component's letter case can change in one move; move the folder whose case changes "
              "itself; nothing written");
-    const std::wstring prefix = source.path.wstring() + L"\\";
-    const std::wstring dest = destination.path.wstring();
-    if (dest.size() > prefix.size() && CompareStringOrdinal(dest.data(), static_cast<int>(prefix.size()),
-            prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL) fail("cannot move a directory into itself");
+    const std::wstring prefix = path_text(source.path) + path_separator;
+    const std::wstring dest = path_text(destination.path);
+    if (dest.size() > prefix.size() && path_prefix(dest, prefix)) fail("cannot move a directory into itself");
     if (destination_exists && !case_only && !flag(arguments, "overwrite"))
         fail("move destination already exists; nothing written");
     std::vector<SourceChange> changes;
@@ -7403,7 +9187,7 @@ Json lsp_move(const Json& arguments, const SearchContext& context,
                 if (!base.managed_projects) { move_configs.push_back(base); continue; }
                 bool found = false;
                 for (const auto& root : base.workspace_roots)
-                    for (const auto& path : source_paths(context, utf8(root.wstring()), {".csproj"}, control.deadline, cancelled)) {
+                    for (const auto& path : source_paths(context, utf8(path_text(root)), {".csproj"}, control.deadline, cancelled)) {
                         control.check();
                         auto selected = project_profile(base, source_descriptor(context, path), context);
                         if (seen.insert(selected.key).second) move_configs.push_back(std::move(selected));
@@ -7413,6 +9197,14 @@ Json lsp_move(const Json& arguments, const SearchContext& context,
             }
         } else if (auto selected = configuration(source, context, cancelled)) move_configs.push_back(std::move(*selected));
     }
+    // SAFETY: every import that names the moved file is rewritten from the server's project index. Without it the server
+    //   knows only the files it opened, so it would rewrite a subset and report success; refuse instead of writing half
+    //   a move. A filesystem move asks no server and stays available.
+    for (const auto& config : move_configs)
+        if (config.on_demand)
+            fail("moving a file rewrites every import that names it, and that needs the server's project index; set "
+                 "\"index\": \"workspace\" in .shgrep/lsp.json (or SHGREP_LSP_INDEX=workspace), or use "
+                 "operation=filesystem to move it without edit; nothing written");
     for (const auto& config : move_configs) {
             const std::string extension = language_extension(source.path);
             if (!directory && std::find(config.extensions.begin(), config.extensions.end(), extension) == config.extensions.end()) continue;
@@ -7445,7 +9237,7 @@ Json lsp_move(const Json& arguments, const SearchContext& context,
                     bool opened = false;
                     for (const auto& id : targets) {
                         std::optional<SourceText> current;
-                        try { current = read_source_text(context, utf8(from_uri(id).wstring())); }
+                        try { current = read_source_text(context, utf8(path_text(from_uri(id)))); }
                         catch (const std::exception&) { continue; }  // workspace_changes reports it below
                         if (session->has_document(*current)) continue;
                         session->pin(*current, control);
@@ -7478,8 +9270,23 @@ Json lsp_move(const Json& arguments, const SearchContext& context,
     return apply_source_changes(changes, arguments, context, cancelled, &arguments);
 }
 
+// CONTRACT: called at shutdown, before the process's statics are destroyed, so every session terminates its server and
+// joins its reader and writer threads while the objects those threads touch are still alive. Idempotent.
+void stop_all_sessions() {
+    std::vector<std::shared_ptr<Session>> sessions;
+    {
+        std::lock_guard lock(registry_mutex);
+        for (const auto& [key, session] : registry) { (void)key; sessions.push_back(session); }
+        registry.clear();
+    }
+    for (auto& session : sessions) session->stop();
+}
+
 void lsp_after_mutation(Json& result, const std::string& tool, const Json& arguments,
                         const SearchContext& context, const std::shared_ptr<std::atomic_bool>& cancelled) {
+    const std::string operation = str(arguments, "operation");
+    const bool local_edit = tool == "edit_file" && operation != "rename" && operation != "safe_delete" &&
+                            operation != "replace_in_files";
     std::vector<std::shared_ptr<Session>> active;
     { std::lock_guard lock(registry_mutex); for (const auto& [key, session] : registry) { (void)key; active.push_back(session); } }
     // After the request's deadline the sync is left to the next request, which catches up the same way.
@@ -7494,14 +9301,17 @@ void lsp_after_mutation(Json& result, const std::string& tool, const Json& argum
         return;
     }
     auto belongs = [](const fs::path& child, const fs::path& root) {
-        const std::wstring candidate = child.wstring(), parent = root.wstring();
+        const std::wstring candidate = path_text(child), parent = path_text(root);
         return candidate.size() >= parent.size() &&
-            CompareStringOrdinal(candidate.data(), static_cast<int>(parent.size()), parent.data(), static_cast<int>(parent.size()), TRUE) == CSTR_EQUAL &&
-            (candidate.size() == parent.size() || parent.ends_with(L"\\") || candidate[parent.size()] == L'\\');
+            path_prefix(candidate, parent) &&
+            (candidate.size() == parent.size() || (!parent.empty() && parent.back() == path_separator) || candidate[parent.size()] == path_separator);
     };
     for (auto& session : active) {
         try {
             auto lock = acquire(*session, control);
+            // Mutation notifications are for live sessions. The next semantic
+            // request starts a stopped server and synchronizes from disk.
+            if (!session->running()) continue;
             try {
                 const auto current = configs(session->config.root, context, cancelled, false);
                 const bool retained = std::any_of(current.begin(), current.end(), [&](const auto& config) {
@@ -7515,7 +9325,6 @@ void lsp_after_mutation(Json& result, const std::string& tool, const Json& argum
                     registry.erase(session->config.key);
                     continue;
                 }
-                session->start(control, &context);
                 bool directory = false;
                 const std::string path = tool == "move_file" ? str(arguments, "destination") : str(arguments, "path");
                 const SourceText descriptor = source_descriptor(context, path, &directory, tool == "delete_file");
@@ -7527,9 +9336,21 @@ void lsp_after_mutation(Json& result, const std::string& tool, const Json& argum
                 const bool relevant = session_contains(descriptor.path);
                 std::optional<SourceText> primary;
                 const std::string extension = language_extension(descriptor.path);
-                if (tool != "delete_file" && relevant && !directory &&
-                    std::find(session->config.extensions.begin(), session->config.extensions.end(), extension) != session->config.extensions.end())
+                const bool serves_file = relevant && !directory &&
+                    std::find(session->config.extensions.begin(), session->config.extensions.end(), extension) != session->config.extensions.end();
+                const bool document_edit = local_edit && session->config.bundled && !session->config.managed_projects;
+                // File-local edits change one source file. Other sessions handle their
+                // own pending watcher events on their next request.
+                if (!serves_file && (document_edit || (tool == "edit_file" &&
+                    (operation == "replace_in_symbol" || operation == "batch_text"))))
+                    continue;
+                session->start(control, &context);
+                if (tool != "delete_file" && serves_file)
                     primary = read_source_text(context, path);
+                if (document_edit && primary) {
+                    session->use_saved(*primary, control);
+                    continue;
+                }
                 if (tool == "move_file") {
                     const auto old = source_descriptor(context, str(arguments, "source"), nullptr, true);
                     if ((relevant || session_contains(old.path)) &&

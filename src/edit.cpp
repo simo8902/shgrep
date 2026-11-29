@@ -1,6 +1,7 @@
 // Editing algorithms adapted from Serena 2.0.0; see third_party/solidlsp-LICENSE.txt.
 #include "edit.hpp"
 #include <unordered_map>
+#include "banner.hpp"
 #include "lsp.hpp"
 #include "path_match.hpp"
 
@@ -17,7 +18,9 @@ namespace shgrep {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr size_t max_file = 64ull << 20, max_plan = 256ull << 20, max_occurrences = 100000;
-[[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
+// A refused call, not a broken one: every use below rejects what the caller asked for (unknown file, no match,
+// ambiguous region), so the agent gets the usage banner and can fix it with its next call.
+[[noreturn]] void fail(const std::string& message) { throw UsageError(message); }
 std::string arg(const Json& args, const char* key, const std::string& fallback = {}) {
     const Json* value = args.get(key);
     return value ? value->string() : fallback;
@@ -30,7 +33,7 @@ bool flag(const Json& args, const char* key) {
     const Json* value = args.get(key);
     return value && value->boolean();
 }
-std::string path_text(const std::filesystem::path& path) {
+std::string edit_path_utf8(const std::filesystem::path& path) {
     const auto text = path.generic_u8string();
     return {reinterpret_cast<const char*>(text.data()), text.size()};
 }
@@ -47,7 +50,9 @@ struct Control {
 bool glob(const std::string& pattern, const std::string& value) {
     if (pattern.empty()) return true;
     auto p = path_wide(pattern), v = path_wide(value);
+#if defined(_WIN32)
     std::replace(p.begin(), p.end(), L'\\', L'/');
+#endif
     std::vector<unsigned char> row(v.size() + 1), next(v.size() + 1);
     row[0] = 1;
     for (size_t i = 0; i < p.size();) {
@@ -72,9 +77,14 @@ bool glob(const std::string& pattern, const std::string& value) {
             const size_t end = path_character_end(p, i);
             for (size_t j = 0; j < v.size();) {
                 const size_t ve = path_character_end(v, j);
-                if (row[j] && ((p[i] == L'?' && v[j] != L'/') ||
-                    CompareStringOrdinal(p.data() + i, static_cast<int>(end - i), v.data() + j,
-                                         static_cast<int>(ve - j), TRUE) == CSTR_EQUAL)) next[ve] = 1;
+#if defined(__linux__)
+                const bool same = std::wstring_view(p).substr(i, end - i) ==
+                    std::wstring_view(v).substr(j, ve - j);
+#else
+                const bool same = CompareStringOrdinal(p.data() + i, static_cast<int>(end - i),
+                    v.data() + j, static_cast<int>(ve - j), TRUE) == CSTR_EQUAL;
+#endif
+                if (row[j] && ((p[i] == L'?' && v[j] != L'/') || same)) next[ve] = 1;
                 j = ve;
             }
             i = end;
@@ -249,7 +259,7 @@ void reject_fields(const Json& args, std::initializer_list<const char*> fields) 
 
 std::string line_edit(const SourceText& source, const Json& args, const std::string& operation,
                       const Control& control) {
-    LogicalText logical(source.text);
+    const std::string& text = source.text;
     const bool insertion = operation == "insert_at_line";
     const int64_t first = number(args, insertion ? "line" : "start_line", 0);
     const int64_t last = insertion ? first : number(args, "end_line", 0);
@@ -259,10 +269,10 @@ std::string line_edit(const SourceText& source, const Json& args, const std::str
     int64_t current = 1;
     while (current < first) {
         control.check();
-        const size_t next = logical.text.find('\n', begin);
+        const size_t next = text.find('\n', begin);
         if (next == std::string::npos) {
-            if (!insertion || current + 1 != first || begin == logical.text.size()) fail("line is outside the file");
-            begin = logical.text.size(); ++current; break;
+            if (!insertion || current + 1 != first || begin == text.size()) fail("line is outside the file");
+            begin = text.size(); ++current; break;
         }
         begin = next + 1; ++current;
     }
@@ -270,9 +280,9 @@ std::string line_edit(const SourceText& source, const Json& args, const std::str
     if (!insertion) {
         for (; current <= last; ++current) {
             control.check();
-            if (end == logical.text.size()) fail("line range is outside the file");
-            const size_t next = logical.text.find('\n', end);
-            end = next == std::string::npos ? logical.text.size() : next + 1;
+            if (end == text.size()) fail("line range is outside the file");
+            const size_t next = text.find('\n', end);
+            end = next == std::string::npos ? text.size() : next + 1;
         }
     }
     std::string replacement;
@@ -280,17 +290,17 @@ std::string line_edit(const SourceText& source, const Json& args, const std::str
         if (!args.get("new_text")) fail("line insertion/replacement requires new_text");
         replacement = LogicalText(arg(args, "new_text")).text;
         if (!replacement.ends_with("\n")) replacement += '\n';
-        if (insertion && begin == logical.text.size() && begin && logical.text.back() != '\n')
+        if (insertion && begin == text.size() && begin && text.back() != '\n')
             replacement.insert(replacement.begin(), '\n');
     }
-    const size_t raw_begin = logical.raw(begin), raw_end = logical.raw(end);
+    const std::string_view ending = nearby_line_ending(text, begin, "\n");
     const std::string raw_replacement = preserve_line_endings(
-        std::string_view(source.text).substr(raw_begin, raw_end - raw_begin), replacement,
-        nearby_line_ending(source.text, raw_begin, logical.eol), control.cancelled);
-    if (raw_replacement.size() > max_file || source.text.size() - (raw_end - raw_begin) > max_file - raw_replacement.size())
+        std::string_view(text).substr(begin, end - begin), replacement,
+        ending == "\r" ? std::string_view("\n") : ending, control.cancelled);
+    if (raw_replacement.size() > max_file || text.size() - (end - begin) > max_file - raw_replacement.size())
         fail("edited file exceeds 64 MiB");
-    std::string result = source.text;
-    result.replace(raw_begin, raw_end - raw_begin, raw_replacement);
+    std::string result = text;
+    result.replace(begin, end - begin, raw_replacement);
     control.check();
     return result;
 }
@@ -305,7 +315,9 @@ std::string preserve_line_endings(std::string_view reference, std::string_view r
     size_t steps = 0;
     const auto deadline = request_deadline(Clock::time_point::max());
     const auto check = [&] {
-        if ((++steps & 1023) != 0) return;
+        // 64 rather than 1024: the line matching below is quadratic, so a cheap check has to happen often enough to
+        // stop a large file inside its deadline rather than one chunk of 1024 steps later.
+        if ((++steps & 63) != 0) return;
         if (cancelled && cancelled->load()) throw std::runtime_error("edit cancelled");
         if (Clock::now() >= deadline) throw std::runtime_error("edit timed out; nothing written");
     };
@@ -435,6 +447,11 @@ std::string preserve_line_endings(std::string_view reference, std::string_view r
             if (found->second != missing && new_index.at(content) != missing) pairs.emplace_back(a, found->second);
         }
         if (!shared) continue;
+        // PERF (#119): the split below compares every line of one side with every line of the other. A region of
+        //   repeated lines (generated tables) past lcs_cells comparisons keeps no alignment instead: its lines take the
+        //   line ending carried from the last aligned line, and the edit is written instead of timing out.
+        constexpr uint64_t lcs_cells = 4'000'000;
+        if (pairs.empty() && static_cast<uint64_t>(a1 - a0) * static_cast<uint64_t>(b1 - b0) > lcs_cells) continue;
         if (!pairs.empty()) {
             std::vector<size_t> tails, previous(pairs.size(), missing);
             for (size_t i = 0; i < pairs.size(); ++i) {
@@ -587,6 +604,20 @@ std::string scoped_content_edit(const SourceText& source, size_t begin, size_t e
     return result;
 }
 
+// A literal replacement needle that is nowhere in the file cannot occur inside or outside any of its symbols, so a
+// symbol-scoped replacement can be refused before a language server is started for it. False whenever the full
+// check must decide: regex mode, or a needle the full check would reject as invalid.
+bool literal_needle_absent(const SourceText& source, const Json& args) {
+    try {
+        if (arg(args, "mode", "literal") != "literal" || !args.get("needle")) return false;
+        const std::string needle = LogicalText(arg(args, "needle")).text;
+        if (needle.empty() || needle.size() > 65536) return false;
+        return LogicalText(source.text).text.find(needle) == std::string::npos;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 std::string outside_content_edit(const SourceText& source,
                                  const std::vector<std::pair<size_t, size_t>>& protected_ranges,
                                  const Json& args, const std::shared_ptr<std::atomic_bool>& cancelled) {
@@ -724,14 +755,21 @@ Json content_edit(const Json& args, const SearchContext& context,
     if (args.get("occurrence_ids") && args.get("expected_count")) fail("use occurrence_ids or expected_count, not both");
     Pattern pattern(args, control);
     std::string include = arg(args, "paths_include_glob"), exclude = arg(args, "paths_exclude_glob");
+#if defined(_WIN32)
     std::replace(include.begin(), include.end(), '\\', '/');
     std::replace(exclude.begin(), exclude.end(), '\\', '/');
+#endif
     if (include.size() > 4096 || exclude.size() > 4096) fail("edit glob exceeds 4096 bytes");
     std::vector<std::string> paths;
     bool directory = false;
     const SourceText scope = source_descriptor(context, arg(args, "path"), &directory);
-    if (!bulk && directory) fail("replace_content requires a file");
-    const std::string scoped = path_text(scope.path.lexically_relative(scope.root));
+    // Name the operation the caller sent (#118): "replace_content requires a file" answered operation=auto and text too.
+    if (!bulk && directory)
+        fail(std::string(operation.empty() ? "this text edit" : "operation=" + operation) + " needs a file, and " +
+             arg(args, "path") + " is a folder; use operation=replace_in_files to edit every match under a folder");
+    if (bulk && directory && args.get("expected_mtime"))
+        fail("expected_mtime requires a single file");
+    const std::string scoped = edit_path_utf8(scope.path.lexically_relative(scope.root));
     auto accepts = [&](const std::string& relative, bool folder) {
         if (!exclude.empty() && (glob(exclude, relative) ||
             (folder && exclude.ends_with("/**") && glob(exclude.substr(0, exclude.size() - 3), relative)))) return false;
@@ -744,16 +782,32 @@ Json content_edit(const Json& args, const SearchContext& context,
         }
         return folder || include.empty() || glob(include, relative);
     };
-    if (directory) paths = source_paths(context, path_text(scope.root), {}, control.deadline, cancelled, accepts);
-    else if (accepts(path_text(scope.path.lexically_relative(scope.root)), false)) paths.push_back(path_text(scope.path));
+    if (directory) paths = source_paths(context, edit_path_utf8(scope.root), {}, control.deadline, cancelled, accepts);
+    else if (accepts(edit_path_utf8(scope.path.lexically_relative(scope.root)), false)) paths.push_back(edit_path_utf8(scope.path));
 
     struct Plan { SourceText before; std::vector<Occurrence> occurrences; };
     std::vector<Plan> plans;
     std::set<std::wstring> seen;
     size_t count = 0, skipped = 0, skipped_lsp = 0, plan_bytes = 0;
     std::string fallback_notice;
-    const std::string binding = source_text_digest(Json(Json::Array{arg(args, "mode", "literal"),
-        arg(args, "needle"), arg(args, "repl")}).dump());
+    const auto assign_ids = [&] {
+        const std::string binding = source_text_digest(Json(Json::Array{arg(args, "mode", "literal"),
+            arg(args, "needle"), arg(args, "repl")}).dump());
+        for (auto& plan : plans) {
+            const std::string path = edit_path_utf8(plan.before.path);
+            const std::string shown = edit_path_utf8(plan.before.path.lexically_relative(plan.before.root));
+            const std::string prefix = path + ":" + plan.before.sha256 + ":" + binding + ":";
+            for (size_t i = 0; i < plan.occurrences.size(); ++i) {
+                control.check();
+                auto& occurrence = plan.occurrences[i];
+                occurrence.id = shown + ":" + std::to_string(i) + "@" +
+                    source_text_digest(prefix + std::to_string(occurrence.start) + ":" +
+                                       std::to_string(occurrence.end)).substr(0, 16);
+                plan_bytes += occurrence.id.size();
+                if (plan_bytes > max_plan) fail("edit planning exceeds 256 MiB; narrow the scope");
+            }
+        }
+    };
     for (const auto& path : paths) {
         control.check();
         SourceText descriptor;
@@ -784,23 +838,26 @@ Json content_edit(const Json& args, const SearchContext& context,
         if (occurrences.size() > max_occurrences - count) fail("edit has over 100000 occurrences; narrow the scope");
         count += occurrences.size();
         plan_bytes += source.text.size();
-        const std::string shown = path_text(source.path.lexically_relative(source.root));
-        for (size_t i = 0; i < occurrences.size(); ++i) {
-            auto& occurrence = occurrences[i];
+        for (auto& occurrence : occurrences) {
             const size_t begin = logical.raw(occurrence.start), end = logical.raw(occurrence.end);
-            occurrence.start = begin; occurrence.end = end;
-            occurrence.replacement = preserve_line_endings(
-                std::string_view(source.text).substr(begin, end - begin), occurrence.replacement,
-                nearby_line_ending(source.text, begin, logical.eol), cancelled);
-            occurrence.id = shown + ":" + std::to_string(i) + "@" +
-                source_text_digest(path_text(source.path) + ":" + source.sha256 + ":" + binding + ":" +
-                                   std::to_string(begin) + ":" + std::to_string(end)).substr(0, 16);
-            plan_bytes += occurrence.id.size() + occurrence.replacement.size() + sizeof(Occurrence);
+            occurrence.start = begin;
+            occurrence.end = end;
+            if (occurrence.replacement.find('\n') != std::string::npos)
+                occurrence.replacement = preserve_line_endings(
+                    std::string_view(source.text).substr(begin, end - begin), occurrence.replacement,
+                    nearby_line_ending(source.text, begin, logical.eol), cancelled);
+            plan_bytes += occurrence.replacement.size() + sizeof(Occurrence);
             if (plan_bytes > max_plan) fail("edit planning exceeds 256 MiB; narrow the scope");
         }
         plans.push_back({std::move(source), std::move(occurrences)});
     }
     auto listing = [&] {
+        assign_ids();
+        // Context lines cost far more than IDs: past this many bytes the listing names only each ID and its lines, so
+        // a huge match set does not build a preview nobody can read. Every selectable ID is still listed.
+        const int64_t asked_output = number(args, "max_output_bytes", 0);
+        const size_t context_cap = asked_output > 0 ? static_cast<size_t>(asked_output) : size_t{256} << 10;
+        size_t context_omitted = 0;
         std::string out = "Found " + std::to_string(count) + " occurrences in " + std::to_string(plans.size()) + " files.\n";
         for (const auto& plan : plans) {
             const LogicalText logical(plan.before.text);
@@ -816,28 +873,48 @@ Json content_edit(const Json& args, const SearchContext& context,
                     at = next + 1;
                 }
             };
-            for (const auto& occurrence : plan.occurrences) {
-                control.check();
-                const size_t start = logical.logical(occurrence.start), end = logical.logical(occurrence.end);
-                while (cursor < start) {
-                    if (logical.text[cursor++] == '\n') { ++line_number; line_start = cursor; }
+            const auto& found = plan.occurrences;
+            for (size_t first = 0; first < found.size();) {
+                // One group: matches that share lines, shown under all their IDs as one before/after pair, so ten
+                // replacements on one line print that line once instead of ten times (#56). Overlapping (ambiguous)
+                // matches stay apart, because their replacements cannot be applied together.
+                size_t group_start = 0, group_line_end = 0, last = first;
+                for (size_t k = first; k < found.size(); ++k) {
+                    control.check();
+                    const size_t start = logical.logical(found[k].start), end = logical.logical(found[k].end);
+                    if (k > first && (start < logical.logical(found[k - 1].end) || start > group_line_end)) break;
+                    while (cursor < start) {
+                        if (logical.text[cursor++] == '\n') { ++line_number; line_start = cursor; }
+                    }
+                    if (k == first) group_start = line_start;
+                    size_t end_line = line_number;
+                    for (size_t at = start; at < end; ++at) if (logical.text[at] == '\n') ++end_line;
+                    if (end > start && logical.text[end - 1] == '\n') --end_line;
+                    out += "[" + found[k].id + "] " + (line_number == end_line ? "line " : "lines ") + std::to_string(line_number);
+                    if (end_line != line_number) out += "-" + std::to_string(end_line);
+                    if (found[k].ambiguous) out += " [ambiguous: pattern matches inside this span]";
+                    out += '\n';
+                    const size_t next = logical.text.find('\n', end);
+                    group_line_end = next == std::string::npos ? logical.text.size() : next;
+                    last = k;
                 }
-                size_t end_line = line_number;
-                for (size_t at = start; at < end; ++at) if (logical.text[at] == '\n') ++end_line;
-                if (end > start && logical.text[end - 1] == '\n') --end_line;
-                out += "[" + occurrence.id + "] " + (line_number == end_line ? "line " : "lines ") + std::to_string(line_number);
-                if (end_line != line_number) out += "-" + std::to_string(end_line);
-                if (occurrence.ambiguous) out += " [ambiguous: pattern matches inside this span]";
-                out += '\n';
-
-                const size_t next = logical.text.find('\n', end);
-                const size_t line_end = next == std::string::npos ? logical.text.size() : next;
-                std::string_view before(logical.text.data() + line_start, line_end - line_start);
-                std::string after(logical.text, line_start, start - line_start);
-                after += LogicalText(occurrence.replacement).text;
-                after.append(logical.text, end, line_end - end);
+                if (out.size() > context_cap) {
+                    context_omitted += last - first + 1;
+                    first = last + 1;
+                    continue;
+                }
+                std::string_view before(logical.text.data() + group_start, group_line_end - group_start);
+                std::string after;
+                size_t copied = group_start;
+                for (size_t k = first; k <= last; ++k) {
+                    const size_t start = logical.logical(found[k].start), end = logical.logical(found[k].end);
+                    after.append(logical.text, copied, start - copied);
+                    after += LogicalText(found[k].replacement).text;
+                    copied = end;
+                }
+                after.append(logical.text, copied, group_line_end - copied);
                 // Serena's line window omits a phantom EOF line and unchanged trailing context.
-                if (line_end == logical.text.size()) {
+                if (group_line_end == logical.text.size()) {
                     if (before.ends_with("\n")) before.remove_suffix(1);
                     if (after.ends_with("\n")) after.pop_back();
                 }
@@ -851,8 +928,13 @@ Json content_edit(const Json& args, const SearchContext& context,
                 }
                 append_block(before, "    - ");
                 append_block(after, "    + ");
+                first = last + 1;
             }
         }
+        if (context_omitted)
+            out += "[context lines omitted for " + std::to_string(context_omitted) + " occurrences past " +
+                   std::to_string(context_cap) + " bytes; their IDs and lines are listed above. Narrow path or "
+                   "paths_include_glob to see them]\n";
         if (skipped) out += "Skipped " + std::to_string(skipped) + " unreadable, binary, or oversized files.\n";
         if (skipped_lsp) out += "[LSP required: skipped " + std::to_string(skipped_lsp) + " programming/XML files; use symbol edits]\n";
         return fallback_notice + out;
@@ -872,6 +954,7 @@ Json content_edit(const Json& args, const SearchContext& context,
     if (const Json* ids = args.get("occurrence_ids")) {
         if (args.get("expected_count")) fail("use occurrence_ids or expected_count, not both");
         if (ids->array().empty() || ids->array().size() > max_occurrences) fail("occurrence_ids must contain 1-100000 IDs");
+        assign_ids();
         std::set<std::string> wanted;
         for (const auto& id : ids->array()) wanted.insert(id.string());
         for (auto& plan : plans) for (auto& occurrence : plan.occurrences)

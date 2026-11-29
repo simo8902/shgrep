@@ -3,35 +3,72 @@
 #include "repl_ipc.hpp"
 #include "repl_cpp.hpp"
 #include "repl_headers_vfs.hpp"
-#include "repl_dll_executor.hpp"
+#if defined(_WIN32)
+#include "repl_coff_jit.hpp"
+#endif
 #include "repl_prelude.hpp"
-#include <clang/AST/ASTConsumer.h>
-#include <clang/AST/Attr.h>
+#include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
-#include <clang/AST/EvaluatedExprVisitor.h>
 #include <clang/AST/DeclTemplate.h>
+#include <clang/AST/PrettyPrinter.h>
 #include <clang/AST/Type.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Stack.h>
 #include <clang/Frontend/CompilerInstance.h>
-#include <clang/Frontend/FrontendPluginRegistry.h>
-#include <clang/Interpreter/Interpreter.h>
-#include <clang/Sema/Sema.h>
+#include <clang/Frontend/FrontendActions.h>
+#include <clang/Lex/Lexer.h>
+#include <clang/Lex/PreprocessorOptions.h>
+#include <clang/Tooling/Inclusions/StandardLibrary.h>
+#include <cling/Interpreter/Interpreter.h>
+#include <cling/Interpreter/JITConfiguration.h>
+#include <cling/Interpreter/RuntimeOptions.h>
+#include <cling/Interpreter/Value.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/Support/TargetSelect.h>
-#include <llvm/Support/thread.h>
 #include <llvm/Support/Process.h>
 #include <llvm/Support/VersionTuple.h>
+#if defined(_WIN32)
 #include <llvm/WindowsDriver/MSVCPaths.h>
+#endif
+#if defined(__linux__)
+#include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
+#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
+#include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
+#include <llvm/Support/PrettyStackTrace.h>
+#include <llvm/Support/Signals.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <dlfcn.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <cstddef>
+#endif
 #include <llvm/Support/raw_ostream.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#if defined(_WIN32)
 #include <io.h>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -39,115 +76,112 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+// Force-link emulated TLS even when the compiler runtime is a static archive.
+extern "C" void* __emutls_get_address(void*);
+#endif
+
 namespace {
 using J = shgrep::Json;
+using shgrep::cpp::CellResultKind;
 using shgrep::repl_ipc::Handle;
 Handle channel_in, channel_out;
 shgrep::repl_ipc::Reader channel_reader;
 std::mutex channel_mutex;
 std::atomic_bool cell_active = false;
-clang::Interpreter* interpreter = nullptr;
-using CellEncoder = const char* (*)(const void*, int, size_t*);
+cling::Interpreter* interpreter = nullptr;
+using CellEncoder = const char* (*)(const void*, CellResultKind, size_t*);
 CellEncoder encode_cell = nullptr;
 void (*flush_cell)() = nullptr;
-const std::string* emission_context = nullptr;
 void startup_phase(const char* phase) {
     shgrep::repl_ipc::write(channel_out.value, J::Object{{"kind", "startup"}, {"phase", phase}});
 }
+void cell_phase(const char* phase) {
+    shgrep::repl_ipc::write(channel_out.value, J::Object{{"kind", "cell_phase"}, {"phase", phase}});
+}
+void report_cell_phase(const char* phase) {
+    if (!cell_active.load()) return;
+    std::lock_guard lock(channel_mutex);
+    if (cell_active.load()) cell_phase(phase);
+}
 
-// Clang's value-printing transformation can leave intermediate temporary
-// destructors unregistered. Feed their definitions through normal codegen
-// while the current incremental module is still open.
-class TemporaryDestructorConsumer final : public clang::ASTConsumer {
-    clang::CompilerInstance& compiler_;
-    std::set<const clang::CXXDestructorDecl*> registered_;
+// Compiler and JIT errors for replies. On Windows the JIT's root causes, reported separately by ORC, come first.
+std::string error_text(llvm::Error error) {
+#if defined(_WIN32)
+    return shgrep::coff_jit::with_jit_errors(llvm::toString(std::move(error)));
+#else
+    return llvm::toString(std::move(error));
+#endif
+}
 
-    class Temporaries final : public clang::EvaluatedExprVisitor<Temporaries> {
-        std::vector<const clang::CXXDestructorDecl*>& destructors_;
-    public:
-        Temporaries(clang::ASTContext& context,
-                    std::vector<const clang::CXXDestructorDecl*>& destructors)
-            : clang::EvaluatedExprVisitor<Temporaries>(context), destructors_(destructors) {}
-        bool shouldVisitDiscardedStmt() const { return false; }
-        void VisitCXXBindTemporaryExpr(clang::CXXBindTemporaryExpr* expression) {
-            destructors_.push_back(expression->getTemporary()->getDestructor());
-            Visit(expression->getSubExpr());
-        }
-    };
-
-public:
-    explicit TemporaryDestructorConsumer(clang::CompilerInstance& compiler)
-        : compiler_(compiler) {}
-
-    bool HandleTopLevelDecl(clang::DeclGroupRef group) override {
-        std::vector<const clang::CXXDestructorDecl*> destructors;
-        Temporaries visitor(compiler_.getASTContext(), destructors);
-        for (auto* declaration : group)
-            if (auto* statement = llvm::dyn_cast<clang::TopLevelStmtDecl>(declaration);
-                statement && statement->isSemiMissing() && statement->getStmt())
-                visitor.Visit(statement->getStmt());
-
-        for (const auto* temporary_destructor : destructors) {
-            auto* destructor = const_cast<clang::CXXDestructorDecl*>(temporary_destructor);
-            const auto* canonical = destructor->getCanonicalDecl();
-            if (registered_.contains(canonical) || destructor->isInvalidDecl() ||
-                destructor->isDeleted() || destructor->isTrivial() ||
-                destructor->getDeclContext()->isDependentContext() ||
-                destructor->hasAttr<clang::DLLImportAttr>())
-                continue;
-
-            auto& sema = compiler_.getSema();
-            sema.MarkFunctionReferenced(destructor->getLocation(), destructor);
-            if (destructor->isDefaulted() && !destructor->hasBody())
-                sema.DefineImplicitDestructor(destructor->getLocation(), destructor);
-            sema.PerformPendingInstantiations(/*LocalOnly=*/false, /*AtEndOfTU=*/false);
-            // Errors fail the cell through the parser's error check, which withdraws the input. A rejected decl
-            //   would leave the parser early, with the input's state still in place.
-            if (compiler_.getDiagnostics().hasErrorOccurred()) return true;
-            auto* definition = destructor->getDefinition();
-            // External declarations still use normal linker resolution.
-            if (!definition || !definition->hasBody()) continue;
-            if (!definition->hasAttr<clang::UsedAttr>())
-                definition->addAttr(clang::UsedAttr::CreateImplicit(compiler_.getASTContext()));
-            // Record before dispatch: this calls the same consumer chain.
-            registered_.insert(canonical);
-            if (!compiler_.getASTConsumer().HandleTopLevelDecl(clang::DeclGroupRef(definition)))
-                return false;
-        }
-        return true;
+#if defined(_WIN32)
+// JIT memory could not be committed. JITLink has no way to fail that step, so the worker reports and exits.
+[[noreturn]] void jit_memory_failure(const char* message) noexcept {
+    try {
+        std::lock_guard lock(channel_mutex);
+        shgrep::repl_ipc::write(channel_out.value, J::Object{{"kind", "fatal"}, {"ok", false}, {"error", message}});
+    } catch (...) {
+        // The parent still sees the worker exit with code 1.
     }
-};
+    std::_Exit(1);
+}
 
-class TemporaryDestructorAction final : public clang::PluginASTAction {
-public:
-    std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(
-        clang::CompilerInstance& compiler, llvm::StringRef) override {
-        return std::make_unique<TemporaryDestructorConsumer>(compiler);
-    }
-    bool ParseArgs(const clang::CompilerInstance&,
-                   const std::vector<std::string>& arguments) override {
-        return arguments.empty();
-    }
-    ActionType getActionType() override { return CmdlineBeforeMainAction; }
-};
-clang::FrontendPluginRegistry::Add<TemporaryDestructorAction> temporary_destructor_action(
-    "shgrep-temporary-destructors", "Register destructors used by final C++ expressions");
+// A C++ exception that left a cell statement is that cell's error. The session and its declarations stay; the
+// cell's later statements did not run.
+void throw_cell_failure() {
+    auto failure = shgrep::coff_jit::take_cell_failure();
+    if (!failure) return;
+    using shgrep::coff_jit::FailureKind;
+    const auto details = [&] { return failure->details.empty() ? J(J::Object{}) : J::parse(failure->details); };
+    if (failure->kind == FailureKind::index_warming)
+        throw shgrep::cpp::IndexWarmingError(failure->message, details());
+    if (failure->kind == FailureKind::symbol_lookup)
+        throw shgrep::cpp::SymbolLookupError(failure->message, details());
+    if (failure->kind == FailureKind::unknown || failure->type.empty()) throw std::runtime_error(failure->message);
+    std::string type = failure->type;
+    for (const std::string_view prefix : {"class ", "struct "})
+        if (type.starts_with(prefix)) type.erase(0, prefix.size());
+    throw std::runtime_error("C++ cell threw " + type + ": " + failure->message);
+}
+#endif
+
+// Cling's DefinitionShadower moves each cell's top-level declarations into an inline namespace __cling_N5<n> and
+// removes a redefined name's older declarations from the translation unit's lookup. A declaration is saved when that
+// lookup still finds it.
+bool cling_shadow_namespace(const clang::Decl* declaration) {
+    const auto* space = llvm::dyn_cast<clang::NamespaceDecl>(declaration);
+    return space && space->isInline() && space->getName().starts_with("__cling_N5");
+}
 
 std::string saved_declarations() {
     std::map<std::string, std::string> names;
-    const auto& context = interpreter->getASTContext();
+    auto& context = interpreter->getCI()->getASTContext();
     const auto& sources = context.getSourceManager();
-    for (const auto* unit : context.getTranslationUnitDecl()->redecls()) {
-        for (const auto* declaration : unit->decls()) {
-            const auto* named = llvm::dyn_cast<clang::NamedDecl>(declaration);
-            if (!named || named->isImplicit() || named->getNameAsString().empty()) continue;
-            const auto location = sources.getPresumedLoc(named->getLocation());
-            if (!location.isValid() || !std::string_view(location.getFilename()).starts_with("shgrep_cell_")) continue;
-            const auto* value = llvm::dyn_cast<clang::ValueDecl>(named);
-            names[named->getQualifiedNameAsString()] = value ? value->getType().getAsString() : "type or namespace";
+    auto* unit = context.getTranslationUnitDecl();
+    clang::PrintingPolicy policy(context.getLangOpts());
+    policy.SuppressInlineNamespace = llvm::to_underlying(clang::PrintingPolicy::SuppressInlineNamespaceMode::All);
+    const auto record = [&](const clang::NamedDecl* named) {
+        if (named->isImplicit() || named->getNameAsString().empty()) return;
+        const auto location = sources.getPresumedLoc(named->getLocation());
+        if (!location.isValid() || !std::string_view(location.getFilename()).starts_with("shgrep_cell_")) return;
+        const auto visible = unit->lookup(named->getDeclName());
+        if (std::find(visible.begin(), visible.end(), named) == visible.end()) return;  // shadowed by a later cell
+        std::string name;
+        llvm::raw_string_ostream stream(name);
+        named->printQualifiedName(stream, policy);
+        const auto* value = llvm::dyn_cast<clang::ValueDecl>(named);
+        names[name] = value ? value->getType().getAsString(policy) : "type or namespace";
+    };
+    for (const auto* declaration : unit->decls()) {
+        if (cling_shadow_namespace(declaration)) {
+            for (const auto* member : llvm::cast<clang::NamespaceDecl>(declaration)->decls())
+                if (const auto* named = llvm::dyn_cast<clang::NamedDecl>(member)) record(named);
+        } else if (const auto* named = llvm::dyn_cast<clang::NamedDecl>(declaration)) {
+            record(named);
         }
     }
     if (names.empty()) return "No persisted C++ declarations.";
@@ -159,6 +193,7 @@ std::string saved_declarations() {
 //   (128 MiB) and counting and discarding the rest. A noisy cell therefore never fills a disk or blocks on a full
 //   pipe, and take() reports the overflow, as the limit was before.
 class Output {
+#if defined(_WIN32)
     static constexpr size_t limit = shgrep::repl_ipc::max_frame / 2;
     Handle read_;
     std::thread drain_;
@@ -268,17 +303,148 @@ public:
         if (over) throw std::runtime_error("C++ output exceeds 128 MiB");
         return text;
     }
+#else
+    static constexpr size_t limit = shgrep::repl_ipc::max_frame / 2;
+    Handle read_, wake_;
+    std::thread drain_;
+    std::atomic_bool paused_{false};
+    std::mutex mutex_;
+    std::string text_;
+    bool over_ = false;
+    std::atomic_int capture_error_{0};
+    void keep(const char* data, size_t size) {
+        std::lock_guard lock(mutex_);
+        const auto room = limit - std::min(limit, text_.size());
+        over_ = over_ || size > room;
+        text_.append(data, std::min(room, size));
+    }
+    void start() {
+        paused_.store(false);
+        drain_ = std::thread([this] {
+            char buffer[65536];
+            pollfd descriptors[]{{read_.value, POLLIN, 0}, {wake_.value, POLLIN, 0}};
+            while (!paused_.load()) {
+                const int result = ::poll(descriptors, std::size(descriptors), 20);
+                if (result < 0 && errno == EINTR) continue;
+                if (result < 0) { capture_error_.store(errno); return; }
+                if (!result) continue;
+                if (paused_.load()) return;
+                const auto count = ::read(read_.value, buffer, sizeof(buffer));
+                if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                if (count <= 0) {
+                    if (count < 0) capture_error_.store(errno);
+                    return;
+                }
+                keep(buffer, static_cast<size_t>(count));
+            }
+        });
+    }
+    void stop() {
+        paused_.store(true);
+        if (!drain_.joinable()) return;
+        uint64_t signal = 1;
+        while (::write(wake_.value, &signal, sizeof(signal)) < 0 && errno == EINTR) {}
+        drain_.join();
+        // Clear the wake before the next drain. pump() collects any remaining stdout bytes.
+        while (::read(wake_.value, &signal, sizeof(signal)) < 0 && errno == EINTR) {}
+    }
+    void check_capture() const {
+        if (const int error = capture_error_.load())
+            throw std::runtime_error("C++ output capture failed: " + std::string(std::strerror(error)));
+    }
+    void pump() {
+        int available = 0;
+        if (::ioctl(read_.value, FIONREAD, &available) < 0) {
+            capture_error_.store(errno);
+            return;
+        }
+        char buffer[65536];
+        while (available > 0) {
+            const auto count = ::read(read_.value, buffer,
+                std::min<size_t>(sizeof(buffer), static_cast<size_t>(available)));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                if (count < 0 && errno != EAGAIN) capture_error_.store(errno);
+                return;
+            }
+            keep(buffer, static_cast<size_t>(count));
+            available -= static_cast<int>(count);
+        }
+    }
+public:
+    Output() {
+        int pipes[2];
+        if (::pipe2(pipes, O_CLOEXEC) != 0)
+            throw std::runtime_error("cannot create C++ output capture");
+        read_.reset(pipes[0]);
+        Handle writer(pipes[1]);
+        // Keep owned ends away from stdio, even when a caller closed stdio.
+        if (read_.value < 3) read_ = shgrep::repl_ipc::duplicate(read_.value, 3);
+        if (writer.value < 3) writer = shgrep::repl_ipc::duplicate(writer.value, 3);
+        const int flags = ::fcntl(read_.value, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(read_.value, F_SETFL, flags | O_NONBLOCK) < 0 ||
+            ::dup2(writer.value, STDOUT_FILENO) < 0 || ::dup2(writer.value, STDERR_FILENO) < 0)
+            throw std::runtime_error("cannot redirect C++ output capture");
+        Handle input(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+        if (input.value < 0 || ::dup2(input.value, STDIN_FILENO) < 0)
+            throw std::runtime_error("cannot detach C++ worker stdin");
+        wake_.reset(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+        if (wake_.value < 0) throw std::runtime_error("cannot create C++ output capture wake event");
+        start();
+    }
+    ~Output() { stop(); }
+    Output(const Output&) = delete;
+    Output& operator=(const Output&) = delete;
+    void flush() {
+        std::cout.flush(); std::cerr.flush(); std::clog.flush();
+        llvm::outs().flush(); llvm::errs().flush();
+        if (flush_cell) flush_cell();
+        fflush(nullptr);
+    }
+    void reset() {
+        flush();
+        stop();
+        pump();
+        check_capture();
+        {
+            std::lock_guard lock(mutex_);
+            text_.clear();
+            over_ = false;
+        }
+        start();
+    }
+    std::string take() {
+        flush();
+        stop();
+        pump();
+        check_capture();
+        std::string text;
+        bool over = false;
+        {
+            std::lock_guard lock(mutex_);
+            text = std::move(text_);
+            over = over_;
+        }
+        start();
+        if (over) throw std::runtime_error("C++ output exceeds 128 MiB");
+        return text;
+    }
+#endif
 };
-std::string result_text(const clang::Value& value, J::Object& reply) {
+std::string result_text(const cling::Value& value, J::Object& reply) {
     if (!value.hasValue()) return {};
     const auto* record = value.getType().getNonReferenceType()->getAsCXXRecordDecl();
     const bool facade = record && record->getQualifiedNameAsString() == "shgrep::cpp::Value";
     const auto* specialization = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(record);
-    const auto standard_argument = [&](unsigned index, const char* name) {
+    const auto type_argument = [&](unsigned index) -> clang::QualType {
         if (!specialization || specialization->getTemplateArgs().size() <= index ||
             specialization->getTemplateArgs()[index].getKind() != clang::TemplateArgument::Type)
-            return false;
-        const auto* argument = specialization->getTemplateArgs()[index].getAsType()->getAsCXXRecordDecl();
+            return {};
+        return specialization->getTemplateArgs()[index].getAsType();
+    };
+    const auto standard_argument = [&](unsigned index, const char* name) {
+        const auto type = type_argument(index);
+        const auto* argument = type.isNull() ? nullptr : type->getAsCXXRecordDecl();
         return argument && argument->getQualifiedNameAsString() == name;
     };
     const bool string = specialization && record->getQualifiedNameAsString() == "std::basic_string" &&
@@ -286,10 +452,23 @@ std::string result_text(const clang::Value& value, J::Object& reply) {
         specialization->getTemplateArgs()[0].getKind() == clang::TemplateArgument::Type &&
         specialization->getTemplateArgs()[0].getAsType()->isCharType() &&
         standard_argument(1, "std::char_traits") && standard_argument(2, "std::allocator");
-    if (facade || string) {
+    bool value_vector = false;
+    if (specialization && record->getQualifiedNameAsString() == "std::vector" &&
+        specialization->getTemplateArgs().size() == 2 &&
+        standard_argument(0, "shgrep::cpp::Value") && standard_argument(1, "std::allocator")) {
+        const auto* allocator = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(
+            type_argument(1)->getAsCXXRecordDecl());
+        value_vector = allocator && allocator->getTemplateArgs().size() == 1 &&
+            allocator->getTemplateArgs()[0].getKind() == clang::TemplateArgument::Type &&
+            allocator->getTemplateArgs()[0].getAsType().getCanonicalType() ==
+                type_argument(0).getCanonicalType();
+    }
+    if (facade || string || value_vector) {
         if (!encode_cell) throw std::runtime_error("C++ result encoder is unavailable");
         size_t length = 0;
-        const char* bytes = encode_cell(value.getPtr(), string ? 1 : 0, &length);
+        const auto kind = facade ? CellResultKind::value :
+            string ? CellResultKind::string : CellResultKind::value_vector;
+        const char* bytes = encode_cell(value.getPtr(), kind, &length);
         if (!bytes || length > shgrep::repl_ipc::max_frame / 2)
             throw std::runtime_error("C++ result encoding failed or exceeded 128 MiB");
         J data = J::parse(std::string(bytes, length));
@@ -297,9 +476,12 @@ std::string result_text(const clang::Value& value, J::Object& reply) {
         reply["value"] = std::move(data);
         return {};
     }
+    // Cling prints the type and the value, as its prompt does: "(int) 3".
     std::string text;
     llvm::raw_string_ostream stream(text);
-    value.printData(stream);
+    value.print(stream);
+    stream.flush();
+    while (!text.empty() && text.back() == '\n') text.pop_back();
     return text;
 }
 
@@ -353,6 +535,23 @@ CellParts split_cell(const std::string& code) {
     if (head_end == 0) return {{}, code, 1};
     return {code.substr(0, head_end), code.substr(head_end), body_line};
 }
+
+bool has_top_level_return(const std::string& code, const clang::LangOptions& options) {
+    clang::Lexer lexer(clang::SourceLocation(), options, code.c_str(), code.c_str(), code.c_str() + code.size());
+    clang::Token token;
+    unsigned braces = 0;
+    bool directive = false;
+    for (;;) {
+        lexer.LexFromRawLexer(token);
+        if (token.is(clang::tok::eof)) return false;
+        if (token.isAtStartOfLine()) directive = token.is(clang::tok::hash);
+        if (directive) continue;
+        if (token.is(clang::tok::l_brace)) ++braces;
+        else if (token.is(clang::tok::r_brace) && braces) --braces;
+        else if (!braces && token.is(clang::tok::raw_identifier) && token.getRawIdentifier() == "return") return true;
+    }
+}
+
 } // namespace
 
 extern "C" const char* shgrep_cpp_bridge(const char* method, const char* arguments) {
@@ -388,6 +587,7 @@ struct InstalledRuntime {
     std::vector<std::filesystem::path> library_directories;
 };
 
+#if defined(_WIN32)
 // vswhere is installed with Visual Studio Installer and reports all product editions.
 // Inherit only the three standard handles so the child cannot retain the worker IPC pipes.
 std::vector<std::filesystem::path> visual_studio_installations(std::string& problem) {
@@ -637,85 +837,115 @@ InstalledRuntime discover_runtime(llvm::vfs::FileSystem& filesystem) {
     return result;
 }
 
+// The ORC runtime loads the shared MSVC runtime's import libraries from one directory. Hard-link (or copy) them
+// from the toolset and SDK found above into the private session directory, which the parent removes after exit.
+std::filesystem::path stage_vc_runtime(const InstalledRuntime& installed, const std::filesystem::path& session) {
+    if (!session.is_absolute() || !std::filesystem::is_directory(session))
+        throw std::runtime_error("C++ worker requires its parent's private session directory");
+    const auto target = session / L"vc-runtime";
+    if (!CreateDirectoryW(target.c_str(), nullptr))
+        throw std::runtime_error("cannot create " + utf8_path(target) + " (Windows error " +
+                                 std::to_string(GetLastError()) + ")");
+    const std::pair<const wchar_t*, const std::filesystem::path*> libraries[] = {
+        {L"vcruntime.lib", &installed.library_directories[0]}, {L"msvcrt.lib", &installed.library_directories[0]},
+        {L"msvcprt.lib", &installed.library_directories[0]}, {L"ucrt.lib", &installed.library_directories[1]}};
+    for (const auto& [name, directory] : libraries) {
+        const auto source = *directory / name;
+        const auto destination = target / name;
+        if (CreateHardLinkW(destination.c_str(), source.c_str(), nullptr)) continue;
+        if (!CopyFileW(source.c_str(), destination.c_str(), TRUE))
+            throw std::runtime_error("cannot stage " + utf8_path(source) + " for the C++ JIT (Windows error " +
+                                     std::to_string(GetLastError()) + ")");
+    }
+    return target;
+}
+
+#endif // Windows runtime discovery
+
 
 
 } // namespace
 
-static int run_repl_worker_session() {
-    try {
-        channel_in = shgrep::repl_ipc::duplicate(GetStdHandle(STD_INPUT_HANDLE));
-        channel_out = shgrep::repl_ipc::duplicate(GetStdHandle(STD_OUTPUT_HANDLE));
-        startup_phase("reading worker initialization");
-        const J startup = channel_reader.read(channel_in.value);
-        if (!startup.get("kind") || startup.get("kind")->string() != "initialize" ||
-            !startup.get("directory"))
-            throw std::runtime_error("C++ worker requires a session initialization message");
-        const auto session_directory = std::filesystem::u8path(startup.get("directory")->string());
-        startup_phase("preparing output capture");
-        Output output;
-        startup_phase("initializing LLVM native target");
-        llvm::InitializeNativeTarget();
-        llvm::InitializeNativeTargetAsmPrinter();
-        llvm::InitializeNativeTargetAsmParser();
 
-        clang::IncrementalCompilerBuilder builder;
-        std::wstring executable(32768, L'\0');
-        const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-        if (!length || length >= executable.size()) throw std::runtime_error("cannot locate C++ worker runtime");
-        executable.resize(length);
-        const auto directory = std::filesystem::path(executable).parent_path();
-        // This is only a virtual mount point: no runtime directory is created.
-        const auto runtime = directory / L"shgrep.dat.mount";
-        startup_phase("mounting shgrep.dat");
-        const auto filesystem = shgrep::repl_headers::create_header_filesystem(directory / L"shgrep.dat", runtime);
-        startup_phase("discovering MSVC and Windows SDK");
-        const auto installed = discover_runtime(*filesystem);
-        const auto resource = runtime / (L"llvm/lib/clang/" SHGREP_LLVM_VERSION_MAJOR);
-        std::vector<std::filesystem::path> headers{resource / L"include"};
-        headers.insert(headers.end(), installed.headers.begin(), installed.headers.end());
-        std::vector<std::string> arguments{"-std=c++26", "-fno-color-diagnostics", "-fexceptions", "-fcxx-exceptions",
-            "-fms-runtime-lib=dll", "-D_ITERATOR_DEBUG_LEVEL=0",
-            "-fms-compatibility-version=" + std::to_string(_MSC_VER / 100) + "." + std::to_string(_MSC_VER % 100),
-            "-fno-emulated-tls", "-ftls-model=global-dynamic", "-nostdinc", "-nostdinc++", "-resource-dir=" + utf8_path(resource)};
-        for (const auto& header : headers) {
-            const auto status = filesystem->status(utf8_path(header));
-            if (!status || !status->isDirectory())
-                throw std::runtime_error("missing or inaccessible C++ compiler include directory: " + utf8_path(header));
-            arguments.push_back("-isystem");
-            arguments.push_back(utf8_path(header));
-        }
-        std::vector<const char*> compiler_arguments;
-        for (const auto& argument : arguments) compiler_arguments.push_back(argument.c_str());
-        builder.SetCompilerArgs(compiler_arguments);
-        startup_phase("creating Clang compiler");
-        auto compiler = builder.CreateCpp();
-        if (!compiler) throw std::runtime_error(llvm::toString(compiler.takeError()));
-        (*compiler)->setVirtualFileSystem(filesystem);
-        (*compiler)->getFrontendOpts().AddPluginActions.push_back("shgrep-temporary-destructors");
-        startup_phase("creating native DLL executor and interpreter");
-        auto executor = std::make_unique<clang::IncrementalExecutorBuilder>();
-        auto native_executor = std::make_unique<shgrep::DllExecutor>(**compiler, session_directory,
-            installed.library_directories, reinterpret_cast<const void*>(&shgrep_cpp_bridge), startup_phase);
-        auto* native = native_executor.get();
-        // Impl is pinned until worker exit, so this buffer survives executor teardown.
-        emission_context = &native->emissionDiagnostics();
-        executor->IE = std::move(native_executor);
-        auto created = clang::Interpreter::create(std::move(*compiler), std::move(executor));
-        if (!created) throw std::runtime_error(llvm::toString(created.takeError()));
-        auto owned = std::move(*created);
-        interpreter = owned.get();
-        // Keep parsing separate so a native bootstrap failure identifies its stage.
-        const std::string bootstrap_source = std::string(shgrep_cpp_prelude) + R"SHGREP_NATIVE(
+// Opt-in benchmark restriction, installed after bootstrap and before any user cell.
+static void restrict_worker_program_execution() {
+#if defined(__linux__)
+#if defined(__x86_64__)
+    constexpr unsigned int architecture = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+    constexpr unsigned int architecture = AUDIT_ARCH_AARCH64;
+#else
+    throw std::runtime_error("--code-work-only is unsupported on this Linux architecture");
+#endif
+#if defined(__x86_64__) || defined(__aarch64__)
+    const sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, architecture, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+#if defined(__x86_64__)
+        // Reject the alternative x32 ABI, including its distinct exec syscalls.
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000U, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+#endif
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_execve, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_execveat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ptrace, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_vm_writev, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    const sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])),
+                             const_cast<sock_filter*>(filter)};
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        throw std::runtime_error("cannot set REPL no_new_privs: " + std::string(std::strerror(errno)));
+    // Capture/JIT can already own threads. Restrict them all, or fail closed.
+    const long result = ::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+    if (result != 0)
+        throw std::runtime_error("cannot install REPL execution restriction (result " +
+            std::to_string(result) + "): " + std::string(std::strerror(errno)));
+#endif
+#else
+    throw std::runtime_error("--code-work-only execution restrictions require Linux");
+#endif
+}
+
+namespace {
+
+constexpr char bootstrap_runtime[] = R"SHGREP_NATIVE(
+#line 1 "shgrep_runtime.cpp"
 #include <cstdio>
 #include <iostream>
 #include <cstdint>
+#include <exception>
+#include <typeinfo>
+#if defined(_WIN32)
 #include <io.h>
 #include <fcntl.h>
-extern "C" const char* shgrep_cell_encode(const void* value, int kind, size_t* length) {
+#endif
+extern "C" const char* shgrep_cell_encode(const void* value, shgrep::cpp::CellResultKind kind, size_t* length) {
     try {
+        using shgrep::cpp::CellResultKind;
         thread_local std::string encoded;
-        encoded = kind == 1 ? shgrep::Json(*static_cast<const std::string*>(value)).dump()
-                            : static_cast<const shgrep::cpp::Value*>(value)->data.dump();
+        switch (kind) {
+        case CellResultKind::value:
+            encoded = static_cast<const shgrep::cpp::Value*>(value)->data.dump();
+            break;
+        case CellResultKind::string:
+            encoded = shgrep::Json(*static_cast<const std::string*>(value)).dump();
+            break;
+        case CellResultKind::value_vector: {
+            const auto& values = *static_cast<const std::vector<shgrep::cpp::Value>*>(value);
+            shgrep::Json::Array array;
+            array.reserve(values.size());
+            for (const auto& item : values) array.push_back(item.data);
+            encoded = shgrep::Json(std::move(array)).dump();
+            break;
+        }
+        }
         *length = encoded.size();
         return encoded.data();
     } catch (...) { *length = 0; return nullptr; }
@@ -724,6 +954,7 @@ extern "C" void shgrep_cell_flush() {
     std::cout.flush(); std::cerr.flush(); std::clog.flush();
     std::fflush(nullptr);
 }
+#if defined(_WIN32)
 extern "C" int shgrep_cell_capture(intptr_t output, int* consumed) {
     *consumed = 0;
     const int descriptor = _open_osfhandle(output, _O_RDWR | _O_BINARY);
@@ -737,68 +968,625 @@ extern "C" int shgrep_cell_capture(intptr_t output, int* consumed) {
     _close(null_input);
     return failed ? -1 : 0;
 }
+// The worker runs each cell initializer (top-level statements and dynamic initializers) through this function, so
+// no exception unwinds into the worker or the JIT runtime. kind: 0 exception, 1 index_warming, 2 symbol_lookup,
+// 3 non-standard exception.
+extern "C" void shgrep_cell_failed(int kind, const char* type, const char* message, const char* details);
+extern "C" int shgrep_cell_run(void (*initializer)()) {
+    const auto report = [](int kind, const std::exception& error, const shgrep::Json* details) {
+        try {
+            const std::string text = details ? details->dump() : std::string();
+            shgrep_cell_failed(kind, typeid(error).name(), error.what(), details ? text.c_str() : nullptr);
+        } catch (...) {
+            shgrep_cell_failed(kind, typeid(error).name(), error.what(), nullptr);
+        }
+    };
+    try {
+        initializer();
+        return 0;
+    } catch (const shgrep::cpp::IndexWarmingError& error) {
+        report(1, error, &error.details);
+    } catch (const shgrep::cpp::SymbolLookupError& error) {
+        report(2, error, &error.details);
+    } catch (const std::exception& error) {
+        report(0, error, nullptr);
+    } catch (...) {
+        shgrep_cell_failed(3, nullptr, "C++ cell threw a non-standard exception", nullptr);
+    }
+    return 1;
+}
+#endif
 )SHGREP_NATIVE";
-        startup_phase("parsing bootstrap cell");
-        auto bootstrap = owned->Parse(bootstrap_source);
-        if (!bootstrap)
-            throw std::runtime_error(llvm::toString(bootstrap.takeError()) + "\n" + output.take());
-        startup_phase("linking/loading/executing bootstrap cell");
-        if (auto error = owned->Execute(*bootstrap))
-            throw std::runtime_error(llvm::toString(std::move(error)) + "\n" + output.take());
-        native->finishBootstrap();
+
+std::string bootstrap_implementation() {
+    return std::string(shgrep_cpp_json_header) + shgrep_cpp_json_source + shgrep_cpp_facade + bootstrap_runtime;
+}
+
+// Standard headers every cell can use without #include. Only #include lines: the worker precompiles them once per
+// build into a PCH that later workers load, and declarations in a PCH could not be redefined by a cell.
+constexpr char prelude_headers[] = R"SHGREP_PRELUDE(#pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <bitset>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <expected>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <numbers>
+#include <numeric>
+#include <optional>
+#include <print>
+#include <queue>
+#include <random>
+#include <ranges>
+#include <regex>
+#include <set>
+#include <span>
+#include <sstream>
+#include <stack>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
+)SHGREP_PRELUDE";
+
+// Names for cells, declared as an input of their own so a cell can still define fs or a literal operator again.
+// No `using namespace std`: with redefinition on, a cell's own count or size would be ambiguous with std's.
+constexpr char prelude_names[] = R"SHGREP_PRELUDE(#line 1 "shgrep_prelude.cpp"
+namespace fs = std::filesystem;
+using namespace std::literals;
+)SHGREP_PRELUDE";
+
+uint64_t fnv1a(std::string_view text, uint64_t hash = 1469598103934665603ull) {
+    for (const unsigned char ch : text) {
+        hash ^= ch;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+// Writes the file through a process-unique temporary name and a rename, so a concurrent reader sees a whole file.
+void publish_file(const std::filesystem::path& path, std::string_view content) {
+#if defined(_WIN32)
+    const std::string process = std::to_string(GetCurrentProcessId());
+#else
+    const std::string process = std::to_string(::getpid());
+#endif
+    auto temporary = path;
+    temporary += ".tmp-" + process;
+    {
+        std::ofstream file(temporary, std::ios::binary);
+        file.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!file) throw std::runtime_error("cannot write " + utf8_path(temporary));
+    }
+    std::error_code ec;
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        if (!std::filesystem::is_regular_file(path, ignored))
+            throw std::runtime_error("cannot write " + utf8_path(path) + ": " + ec.message());
+    }
+}
+
+// Precompiles the prelude header with a copy of the interpreter's own compiler invocation, so the PCH matches the
+// language, target and preprocessor options of the workers that load it (cling CIFactory.cpp reads it back through
+// -include-pch). The frontend writes through a temporary file and renames it.
+void write_prelude_pch(clang::CompilerInstance& compiler, const std::filesystem::path& header,
+                       const std::filesystem::path& pch) {
+    auto invocation = std::make_shared<clang::CompilerInvocation>(compiler.getInvocation());
+    auto& preprocessor = invocation->getPreprocessorOpts();
+    preprocessor.clearRemappedFiles();  // the copy would alias Cling's own input buffers
+    preprocessor.ImplicitPCHInclude.clear();
+    auto& frontend = invocation->getFrontendOpts();
+    frontend.ProgramAction = clang::frontend::GeneratePCH;
+    frontend.Inputs.clear();
+    frontend.Inputs.emplace_back(utf8_path(header), clang::InputKind(clang::Language::CXX).getHeader());
+    frontend.OutputFile = utf8_path(pch);
+    frontend.UseTemporary = true;
+    frontend.DisableFree = false;
+    frontend.AddPluginActions.clear();
+    clang::CompilerInstance generator(std::move(invocation));
+    generator.setVirtualFileSystem(compiler.getVirtualFileSystemPtr());
+    generator.createDiagnostics();
+    clang::GeneratePCHAction action;
+    if (!generator.ExecuteAction(action)) throw std::runtime_error("cannot precompile the C++ prelude");
+}
+
+// Headers for the standard names a failed cell used without their header: "no member/template/type named 'X' in
+// namespace 'std'" (or a nested std namespace), looked up in Clang's standard library table.
+std::vector<std::string> missing_standard_headers(const std::string& diagnostics) {
+    std::set<std::string> headers;
+    constexpr std::string_view marker = "' in namespace '";
+    for (const std::string_view kind : {"no member named '", "no template named '", "no type named '"}) {
+        for (size_t at = diagnostics.find(kind); at != std::string::npos; at = diagnostics.find(kind, at)) {
+            at += kind.size();
+            const size_t name_end = diagnostics.find('\'', at);
+            if (name_end == std::string::npos) break;
+            if (diagnostics.compare(name_end, marker.size(), marker) != 0) continue;
+            const size_t scope_start = name_end + marker.size();
+            const size_t scope_end = diagnostics.find('\'', scope_start);
+            if (scope_end == std::string::npos) break;
+            const std::string scope = diagnostics.substr(scope_start, scope_end - scope_start);
+            if (scope != "std" && !scope.starts_with("std::")) continue;
+            const auto symbol = clang::tooling::stdlib::Symbol::named(scope + "::", diagnostics.substr(at, name_end - at));
+            if (!symbol) continue;
+            if (const auto header = symbol->header()) headers.insert(header->name().str());
+        }
+    }
+    return {headers.begin(), headers.end()};
+}
+
+} // namespace
+
+namespace {
+
+// The temporary directory, where the server already creates each session's private directory (src/repl.cpp
+// SessionFiles): agent sandboxes that let shgrep run usually allow writes there and deny them in the user profile.
+std::filesystem::path header_cache_root() {
+    std::error_code ec;
+    const auto temporary = std::filesystem::temp_directory_path(ec);
+    if (ec) throw std::runtime_error("C++ REPL cannot locate the temporary directory for its header cache: " +
+                                     ec.message());
+    return temporary / "shgrep-headers";
+}
+
+// Cling checks its resource and include directories on disk while it creates its compiler, before shgrep could
+// mount shgrep.dat as virtual files (cling CIFactory.cpp). The packed headers are therefore unpacked once per
+// shgrep.dat into a cache named after its size and time. A finished copy holds a ready marker, so a copy that was
+// partly cleaned up is unpacked again; a worker that loses the final rename to another worker uses the winner's copy.
+std::filesystem::path unpack_headers(llvm::vfs::FileSystem& filesystem, const std::filesystem::path& mount,
+                                     const std::filesystem::path& pack) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(pack, ec);
+    if (ec) throw std::runtime_error("cannot read " + utf8_path(pack) + ": " + ec.message());
+    const auto stamp = std::filesystem::last_write_time(pack, ec);
+    if (ec) throw std::runtime_error("cannot read the time of " + utf8_path(pack) + ": " + ec.message());
+    char id[64];
+    std::snprintf(id, sizeof(id), "%llx-%llx", static_cast<unsigned long long>(size),
+                  static_cast<unsigned long long>(stamp.time_since_epoch().count()));
+    const auto root = header_cache_root();
+    const auto target = root / id;
+    if (std::filesystem::is_regular_file(target / "ready", ec)) return target;
+    const auto unwritable = [&](const std::filesystem::path& path, const std::string& detail) {
+        return std::runtime_error("C++ REPL cannot write its header cache " + utf8_path(path) + ": " + detail +
+                                  ". The worker needs write access to the temporary directory (TEMP or TMP).");
+    };
+    std::filesystem::create_directories(root, ec);
+    if (ec) throw unwritable(root, ec.message());
+#if defined(_WIN32)
+    const std::string process = std::to_string(GetCurrentProcessId());
+#else
+    const std::string process = std::to_string(::getpid());
+#endif
+    const auto staging = root / (std::string(id) + ".partial-" + process);
+    std::filesystem::remove_all(staging, ec);
+    // The packed file system names its entries by their lookup key, which on Windows is lower case with forward
+    // slashes (fold_path in src/repl_headers_vfs.cpp), so the mount prefix is removed in that same form.
+    const auto folded = [](std::string text) {
+#if defined(_WIN32)
+        for (char& ch : text) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            if (ch == '\\') ch = '/';
+        }
+#endif
+        return text;
+    };
+    const std::string prefix = folded(utf8_path(mount.lexically_normal())) + "/";
+    for (const char* name : {"llvm/lib/clang/" SHGREP_LLVM_VERSION_MAJOR "/include", "cling/include"}) {
+        const auto source = mount / std::filesystem::u8path(name);
+        std::error_code walk;
+        for (llvm::vfs::recursive_directory_iterator it(filesystem, utf8_path(source), walk), end;
+             !walk && it != end; it.increment(walk)) {
+            if (it->type() != llvm::sys::fs::file_type::regular_file) continue;
+            const std::string entry = folded(it->path().str());
+            if (!entry.starts_with(prefix) || entry.size() == prefix.size())
+                throw std::runtime_error("shgrep.dat entry " + it->path().str() + " is outside " + utf8_path(mount));
+            const auto destination = staging / std::filesystem::u8path(entry.substr(prefix.size()));
+            auto buffer = filesystem.getBufferForFile(it->path());
+            if (!buffer)
+                throw std::runtime_error("cannot read " + it->path().str() + " from shgrep.dat: " +
+                                         buffer.getError().message());
+            std::filesystem::create_directories(destination.parent_path(), ec);
+            if (ec) throw unwritable(destination.parent_path(), ec.message());
+            std::ofstream file(destination, std::ios::binary);
+            file.write((*buffer)->getBufferStart(), static_cast<std::streamsize>((*buffer)->getBufferSize()));
+            if (!file) throw unwritable(destination, "the file cannot be written");
+        }
+        if (walk) throw std::runtime_error("cannot list " + utf8_path(source) + " in shgrep.dat: " + walk.message());
+    }
+    if (!std::filesystem::is_regular_file(staging / "cling/include/cling/Interpreter/RuntimeUniverse.h"))
+        throw std::runtime_error("shgrep.dat lacks Cling's runtime headers; use shgrep.dat from the same build");
+    if (!std::ofstream(staging / "ready")) throw unwritable(staging / "ready", "the file cannot be written");
+    // A copy without its ready marker is incomplete (an interrupted unpack or a partial cleanup of the temporary
+    // directory); replace it unless another worker has just published a complete one.
+    if (std::filesystem::exists(target, ec) && !std::filesystem::is_regular_file(target / "ready", ec))
+        std::filesystem::remove_all(target, ec);
+    std::filesystem::rename(staging, target, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove_all(staging, ignored);
+        if (!std::filesystem::is_regular_file(target / "ready", ignored))
+            throw unwritable(target, ec.message());
+    }
+    return target;
+}
+
+#if defined(_WIN32)
+// Cling's runtime prelude defines _onexit, __dllonexit and at_quick_exit through __cxa_atexit(f, arg, __dso_handle),
+// and defines __dso_handle as the Interpreter (cling Interpreter.cpp, Initialize). Those functions run when the
+// transaction that registered them is unloaded, or at shutdown.
+int cling_cxa_atexit(void (*function)(void*), void* argument, void* interpreter_handle) {
+    static_cast<cling::Interpreter*>(interpreter_handle)->AddAtExitFunc(function, argument);
+    return 0;
+}
+#endif
+
+#if defined(__linux__)
+// Linux cells use Cling's default ELF JIT. The backend is RTLD_LOCAL, so process-wide lookup cannot see Cling's
+// runtime (value capture and printing) or the facade bridge; search this module directly without promoting LLVM into
+// the process's global scope. thread_local stays emulated: the backend links compiler-rt's __emutls_get_address.
+void install_linux_jit() {
+    cling::JITConfiguration configuration;
+    configuration.ConfigureTargetMachine = [](llvm::orc::JITTargetMachineBuilder& machine) {
+        machine.getOptions().EmulatedTLS = true;
+    };
+    configuration.Created = [](llvm::orc::LLJIT& jit) -> llvm::Error {
+        if (auto error = jit.getMainJITDylib().define(llvm::orc::absoluteSymbols({
+                {jit.mangleAndIntern("shgrep_cpp_bridge"),
+                    {llvm::orc::ExecutorAddr::fromPtr(&shgrep_cpp_bridge), llvm::JITSymbolFlags::Exported}},
+                {jit.mangleAndIntern("__emutls_get_address"),
+                    {llvm::orc::ExecutorAddr::fromPtr(&__emutls_get_address), llvm::JITSymbolFlags::Exported}}})))
+            return error;
+        Dl_info backend{};
+        if (!dladdr(reinterpret_cast<const void*>(&shgrep_cpp_bridge), &backend) || !backend.dli_fname)
+            return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                "cannot locate the compiler backend for JIT runtime lookup");
+        void* module = dlopen(backend.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
+        if (!module) {
+            const char* detail = dlerror();
+            return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                "cannot access the compiler backend for JIT runtime lookup: %s", detail ? detail : "dlopen failed");
+        }
+        jit.getProcessSymbolsJITDylib()->addGenerator(std::make_unique<llvm::orc::DynamicLibrarySearchGenerator>(
+            llvm::sys::DynamicLibrary(module), jit.getDataLayout().getGlobalPrefix()));
+        // compiler_entry() pins the original handle for process lifetime; drop only this RTLD_NOLOAD reference.
+        dlclose(module);
+        return llvm::Error::success();
+    };
+    cling::setJITConfiguration(std::move(configuration));
+}
+#endif
+
+} // namespace
+
+static int run_repl_worker_session() {
+    try {
+#if defined(_WIN32)
+        channel_in = shgrep::repl_ipc::duplicate(GetStdHandle(STD_INPUT_HANDLE));
+        channel_out = shgrep::repl_ipc::duplicate(GetStdHandle(STD_OUTPUT_HANDLE));
+#else
+        channel_in = shgrep::repl_ipc::duplicate(STDIN_FILENO, 3);
+        channel_out = shgrep::repl_ipc::duplicate(STDOUT_FILENO, 3);
+#endif
+        startup_phase("reading worker initialization");
+        const J startup = channel_reader.read(channel_in.value);
+        if (!startup.get("kind") || startup.get("kind")->string() != "initialize" ||
+            !startup.get("directory"))
+            throw std::runtime_error("C++ worker requires a session initialization message");
+        const auto session_directory = std::filesystem::u8path(startup.get("directory")->string());
+        const bool code_work_only = startup.get("code_work_only") && startup.get("code_work_only")->boolean();
+#if defined(__linux__)
+        // Cling compiles the bootstrap when a worker starts; there are no build-time artifacts to prepare.
+        if (startup.get("prepare_pch") && startup.get("prepare_pch")->boolean()) {
+            shgrep::repl_ipc::write(channel_out.value, J::Object{{"kind", "pch_ready"}});
+            return 0;
+        }
+#endif
+        startup_phase("preparing output capture");
+#if defined(_WIN32)
+        Output output;
+#else
+        if (const char* trace = std::getenv("SHGREP_REPL_CRASH_TRACE"); trace && std::string_view(trace) == "1") {
+            // Capture replaces stderr below. Reconnect it to the server log before LLVM prints its crash trace.
+            static const Handle crash_stderr(::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3));
+            if (crash_stderr.value >= 0) {
+                llvm::sys::AddSignalHandler([](void*) {
+                    (void)::dup2(crash_stderr.value, STDERR_FILENO);
+                }, nullptr);
+                llvm::EnablePrettyStackTrace();
+                llvm::sys::PrintStackTraceOnErrorSignal("shgrep");
+            }
+        }
+        // Register capture ownership before any JIT code runs: capture outlives all JIT TLS and global destructors
+        // on this execution thread.
+        thread_local std::unique_ptr<Output> retained_output;
+        retained_output = std::make_unique<Output>();
+        auto& output = *retained_output;
+#endif
+        startup_phase("initializing LLVM native target");
+        llvm::InitializeNativeTarget();
+        llvm::InitializeNativeTargetAsmPrinter();
+        llvm::InitializeNativeTargetAsmParser();
+
+#if defined(_WIN32)
+        std::wstring executable(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        if (!length || length >= executable.size()) throw std::runtime_error("cannot locate C++ worker runtime");
+        executable.resize(length);
+        const auto directory = std::filesystem::path(executable).parent_path();
+#else
+        const auto directory = std::filesystem::read_symlink("/proc/self/exe").parent_path();
+#endif
+        // This is only a virtual mount point: no runtime directory is created.
+        const auto runtime = directory / "shgrep.dat.mount";
+        startup_phase("mounting shgrep.dat");
+        const auto filesystem = shgrep::repl_headers::create_header_filesystem(directory / "shgrep.dat", runtime);
+        startup_phase("unpacking C++ headers");
+        const auto unpacked = unpack_headers(*filesystem, runtime, directory / "shgrep.dat");
+        const auto resource = unpacked / "llvm/lib/clang/" SHGREP_LLVM_VERSION_MAJOR;
+        const auto cling_include = unpacked / "cling/include";
+        std::vector<std::string> arguments{"shgrep-worker", "-std=c++26", "-fno-color-diagnostics",
+            "-fexceptions", "-fcxx-exceptions", "-femulated-tls", "-resource-dir=" + utf8_path(resource)};
+#if defined(_WIN32)
+        startup_phase("discovering MSVC and Windows SDK");
+        const auto installed = discover_runtime(*filesystem);
+        arguments.insert(arguments.end(), {"-fms-runtime-lib=dll", "-D_ITERATOR_DEBUG_LEVEL=0",
+            "-fms-compatibility-version=" + std::to_string(_MSC_VER / 100) + "." + std::to_string(_MSC_VER % 100),
+            "-nostdinc", "-nostdinc++", "-isystem", utf8_path(resource / "include")});
+        for (const auto& header : installed.headers) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(header, ec))
+                throw std::runtime_error("missing or inaccessible C++ compiler include directory: " + utf8_path(header));
+            arguments.push_back("-isystem");
+            arguments.push_back(utf8_path(header));
+        }
+#else
+        // Clang discovers the installed native C/C++ SDK; only builtin headers are packed.
+#if defined(_LIBCPP_VERSION)
+        arguments.emplace_back("-stdlib=libc++");
+#else
+        arguments.emplace_back("-stdlib=libstdc++");
+#if defined(_GLIBCXX_USE_CXX11_ABI)
+        arguments.emplace_back("-D_GLIBCXX_USE_CXX11_ABI=" + std::to_string(_GLIBCXX_USE_CXX11_ABI));
+#endif
+#endif
+#endif
+        arguments.push_back("-I" + utf8_path(cling_include));
+        // Cell source is already in the model request. Keep locations and diagnostic messages
+        // without echoing the cell for every candidate constructor or overload.
+        if (startup.get("code_mode") && startup.get("code_mode")->boolean()) {
+            arguments.emplace_back("-fno-caret-diagnostics");
+            arguments.emplace_back("-fshow-overloads=best");
+        }
+        // Errors only, at most three: a failed cell's reply carried kilobytes of warnings, and every refused cell
+        // costs the model a request (bench/REPL-LOSS-INVESTIGATION-2026-11-24.md).
+        arguments.emplace_back("-w");
+        arguments.emplace_back("-ferror-limit=3");
+        // The prelude PCH is named after the prelude and every compiler argument, so another build, toolset or SDK
+        // gets its own file.
+        std::string pch_shape(prelude_headers);
+        for (const auto& argument : arguments) pch_shape += '\n' + argument;
+        char pch_name[48];
+        std::snprintf(pch_name, sizeof(pch_name), "prelude-%016llx",
+                      static_cast<unsigned long long>(fnv1a(pch_shape)));
+        const auto prelude_header = unpacked / (std::string(pch_name) + ".hpp");
+        const auto prelude_pch = unpacked / (std::string(pch_name) + ".pch");
+        std::error_code pch_status;
+        const bool use_pch = std::filesystem::is_regular_file(prelude_pch, pch_status) &&
+                             std::filesystem::is_regular_file(prelude_header, pch_status);
+        if (use_pch) {
+            arguments.emplace_back("-include-pch");
+            arguments.push_back(utf8_path(prelude_pch));
+        }
+        std::vector<const char*> compiler_arguments;
+        for (const auto& argument : arguments) compiler_arguments.push_back(argument.c_str());
+#if defined(_WIN32)
+        startup_phase("staging MSVC runtime libraries for the JIT");
+        const auto vc_runtime = stage_vc_runtime(installed, session_directory);
+        const auto orc_runtime = directory / L"orc_rt-x86_64.lib";
+        if (const auto status = std::filesystem::status(orc_runtime); !std::filesystem::is_regular_file(status))
+            throw std::runtime_error("C++ REPL requires its JIT runtime " + utf8_path(orc_runtime) +
+                                     "; keep orc_rt-x86_64.lib from the same build beside shgrep.exe");
+        shgrep::coff_jit::install_cling_jit({
+            .orc_runtime = orc_runtime,
+            .vc_runtime = vc_runtime,
+            .oldnames = installed.library_directories[0] / L"oldnames.lib",  // required by discover_runtime
+            .bridge = reinterpret_cast<const void*>(&shgrep_cpp_bridge),
+            .cxa_atexit = &cling_cxa_atexit,
+            .fatal = jit_memory_failure});
+#else
+        (void)session_directory;
+        install_linux_jit();
+#endif
+        startup_phase("creating Cling interpreter");
+        // SAFETY: never destroyed. Cell threads and their thread_local destructors can run JIT code until the process
+        // exits; shutdown runs the cells' static destructors explicitly instead.
+        auto* owned = new cling::Interpreter(static_cast<int>(compiler_arguments.size()), compiler_arguments.data(),
+                                             nullptr);
+        if (!owned->isValid()) throw std::runtime_error("cannot create the Cling interpreter\n" + output.take());
+        // Cling's DefinitionShadower: a later cell may define a name again, and its definition replaces the earlier
+        // one, including the prelude's s (cling DefinitionShadower.cpp).
+        owned->getRuntimeOptions().AllowRedefinition = 1;
+        interpreter = owned;
+        if (use_pch) {
+            // A PCH the compiler rejected (for example after a toolset update) leaves the prelude undeclared. Remove
+            // it, so the next worker precompiles the prelude again.
+            startup_phase("checking the precompiled C++ prelude");
+            if (owned->declare("namespace shgrep_prelude_check { using type = std::regex; }\n") !=
+                cling::Interpreter::kSuccess) {
+                std::error_code ignored;
+                std::filesystem::remove(prelude_pch, ignored);
+                throw std::runtime_error("the precompiled C++ prelude " + utf8_path(prelude_pch) +
+                    " could not be loaded and was removed; the next C++ worker precompiles it again\n" + output.take());
+            }
+        } else {
+            startup_phase("compiling the C++ prelude");
+            publish_file(prelude_header, prelude_headers);
+            if (owned->declare("#include \"" + utf8_path(prelude_header) + "\"\n") != cling::Interpreter::kSuccess)
+                throw std::runtime_error("the C++ prelude failed to compile\n" + output.take());
+            startup_phase("precompiling the C++ prelude for later workers");
+            try {
+                write_prelude_pch(*owned->getCI(), prelude_header, prelude_pch);
+            } catch (const std::exception& error) {
+                // This worker already has the prelude; later workers compile it again until a PCH exists. The latency
+                // trace (SHGREP_LATENCY_TRACE=1) shows this phase.
+                const std::string phase = std::string("C++ prelude was not precompiled: ") + error.what();
+                startup_phase(phase.substr(0, 200).c_str());
+            }
+        }
+        startup_phase("compiling bootstrap");
+        if (owned->declare(std::string(prelude_names) + bootstrap_implementation()) != cling::Interpreter::kSuccess)
+            throw std::runtime_error("C++ bootstrap failed to compile\n" + output.take());
+#if defined(_WIN32)
         startup_phase("resolving cell runtime and redirecting shared CRT output");
+#else
+        startup_phase("resolving bootstrap helpers");
+#endif
+        // A missing address means the bootstrap module failed to link or initialize; the JIT's root causes and
+        // Cling's own messages (captured stderr) say why.
         auto lookup = [&](const char* name) {
-            auto symbol = native->getSymbolAddress(name, clang::IncrementalExecutor::IRName);
-            if (!symbol) throw std::runtime_error(llvm::toString(symbol.takeError()));
-            return symbol->getValue();
+            void* address = owned->getAddressOfGlobal(name);
+            if (address) return address;
+            std::string detail = std::string("C++ bootstrap symbol is unavailable: ") + name;
+#if defined(_WIN32)
+            detail = shgrep::coff_jit::with_jit_errors(std::move(detail));
+#endif
+            const std::string captured = output.take();
+            if (!captured.empty()) detail += "\nCaptured worker output:\n" + captured;
+            throw std::runtime_error(detail);
         };
         encode_cell = reinterpret_cast<CellEncoder>(lookup("shgrep_cell_encode"));
         flush_cell = reinterpret_cast<void (*)()>(lookup("shgrep_cell_flush"));
+#if defined(_WIN32)
+        shgrep::coff_jit::set_cell_runner(reinterpret_cast<int (*)(void (*)())>(lookup("shgrep_cell_run")));
         const auto capture = reinterpret_cast<int (*)(intptr_t, int*)>(lookup("shgrep_cell_capture"));
         auto capture_handle = shgrep::repl_ipc::duplicate(GetStdHandle(STD_OUTPUT_HANDLE));
         int consumed = 0;
         const int capture_error = capture(reinterpret_cast<intptr_t>(capture_handle.value), &consumed);
         if (consumed) capture_handle.value = nullptr; // owned and closed by the cell runtime
         if (capture_error) throw std::runtime_error("cannot redirect the shared C++ runtime output");
+#endif
+        if (code_work_only) {
+            startup_phase("installing code-work execution restriction");
+            restrict_worker_program_execution();
+        }
         output.reset();
-        shgrep::repl_ipc::write(channel_out.value, J::Object{{"kind", "ready"}, {"ok", true}});
+        shgrep::repl_ipc::write(channel_out.value, J::Object{{"kind", "ready"}, {"ok", true}, {"execution_restricted", code_work_only}});
         uint64_t cell = 0;
         for (;;) {
             const J request = channel_reader.read(channel_in.value);
             if (request.get("kind") && request.get("kind")->string() == "shutdown") {
+                owned->runAndRemoveStaticDestructors();
                 output.flush();
                 return 0;
             }
             if (!request.get("code")) throw std::runtime_error("C++ worker requires code");
             output.reset();
             J::Object reply{{"kind", "result"}, {"ok", true}};
-            bool compiler_failed = false;
             std::string rendered;
+            std::string carried_output;  // output kept ahead of the final capture: a note, or a failed attempt's diagnostics
             {
                 std::lock_guard lock(channel_mutex);
                 cell_active.store(true);
             }
             try {
-                clang::Value value;
                 const std::string file = "shgrep_cell_" + std::to_string(++cell) + ".cpp";
+#if defined(_WIN32)
+                (void)shgrep::coff_jit::take_cell_failure();  // only this cell's exceptions count
+                (void)shgrep::coff_jit::with_jit_errors({});  // and only this cell's JIT errors
+#endif
+                report_cell_phase("checking C++ cell syntax");
                 const CellParts parts = split_cell(request.get("code")->string());
-                // The leading #include block runs as its own input first. clang-repl withdraws every declaration of a
-                // failed input, those of headers it included too, but keeps the preprocessor state, so the headers'
-                // include guards would stay defined and a later #include of them would add nothing (#70).
-                // Failed compilation can retain invalid template specializations in earlier translation units (#86).
-                // Retire the interpreter instead of reusing that state or replaying cells with side effects.
-                if (!parts.head.empty())
-                    if (auto error = owned->ParseAndExecute("#line 1 \"" + file + "\"\n" + parts.head)) {
-                        compiler_failed = true;
-                        throw std::runtime_error(llvm::toString(std::move(error)));
+                if (has_top_level_return(parts.body, owned->getCI()->getLangOpts()))
+                    throw std::runtime_error("return is not allowed at the top level of a C++ cell. "
+                        "For several Values use std::vector{a, b} as the final expression, or put the statements "
+                        "inside a lambda ending with return std::vector{a, b}; }().");
+                // Cling unloads a failed input (its declarations and the macros it defined), and the session keeps
+                // every earlier cell. The leading #include block still runs as its own input first, so a failing
+                // body keeps the headers it included.
+                const auto run = [&](const std::string& code, cling::Value* value) {
+                    switch (owned->process(code, value, nullptr, /*disableValuePrinting=*/true)) {
+                    case cling::Interpreter::kSuccess: break;
+                    case cling::Interpreter::kMoreInputExpected:
+                        throw std::runtime_error("Parsing failed.\nThe C++ cell is incomplete: a brace, parenthesis, "
+                                                 "comment or literal is not closed.");
+                    default: {
+                        // Compile errors are Cling's diagnostics in the captured output. A link failure has JIT
+                        // root causes instead and is not a parse error.
+                        std::string failure = "Parsing failed.";
+#if defined(_WIN32)
+                        if (const auto linked = shgrep::coff_jit::with_jit_errors({}); !linked.empty())
+                            failure = linked + "The C++ cell failed to link or initialize; see the JIT errors above.";
+#endif
+                        throw std::runtime_error(failure);
                     }
+                    }
+#if defined(_WIN32)
+                    throw_cell_failure();
+#endif
+                };
+                if (!parts.head.empty()) {
+                    report_cell_phase("compiling/executing C++ cell directives");
+                    run("#line 1 \"" + file + "\"\n" + parts.head, nullptr);
+                }
+                cling::Value value;
                 if (parts.body.find_first_not_of(" \t\r\n") != std::string::npos) {
-                    const std::string code = "#line " + std::to_string(parts.body_line) + " \"" + file + "\"\n" + parts.body;
-                    if (auto error = owned->ParseAndExecute(code, &value)) {
-                        compiler_failed = true;
-                        throw std::runtime_error(llvm::toString(std::move(error)));
+                    report_cell_phase("compiling/executing C++ cell body");
+                    const std::string body = "#line " + std::to_string(parts.body_line) + " \"" + file + "\"\n" +
+                                             parts.body;
+                    try {
+                        run(body, &value);
+                    } catch (const std::runtime_error& error) {
+                        // A standard name used without its header: include the header as its own input, which later
+                        // cells keep, and compile the body again. A body that failed to compile never ran, so the
+                        // second attempt is its first run.
+                        if (!std::string_view(error.what()).starts_with("Parsing failed.")) throw;
+                        std::string diagnostics = output.take();
+                        const auto headers = missing_standard_headers(diagnostics);
+                        if (headers.empty()) {
+                            carried_output = std::move(diagnostics);
+                            throw;
+                        }
+                        std::string includes, names;
+                        for (const auto& header : headers) {
+                            includes += "#include " + header + "\n";
+                            names += (names.empty() ? "" : ", ") + header;
+                        }
+                        carried_output = "[C++ cell: added #include " + names + " and compiled the cell again]\n";
+                        report_cell_phase("adding missing standard headers to the C++ cell");
+                        run("#line 1 \"" + file + "\"\n" + includes, nullptr);
+                        run(body, &value);
                     }
                 }
+                report_cell_phase("encoding and releasing C++ result");
                 rendered = result_text(value, reply);
             } catch (const shgrep::cpp::IndexWarmingError& error) {
                 reply["ok"] = false;
@@ -820,24 +1608,21 @@ extern "C" int shgrep_cell_capture(intptr_t output, int* consumed) {
             // Finish in-flight facade calls before returning the cell response.
             std::lock_guard lock(channel_mutex);
             cell_active.store(false);
-            std::string text = output.take();
+            cell_phase("collecting C++ output");
+            std::string text = carried_output + output.take();
             if (!rendered.empty()) {
                 if (!text.empty() && text.back() != '\n') text += '\n';
                 text += rendered;
             }
             reply["text"] = std::move(text);
-            if (native->failed()) {
-                reply["kind"] = "fatal";
-                reply["error"] = (reply.contains("error") ? reply["error"].string() : "C++ DLL executor failed") +
-                                 std::string("\n") + reply["text"].string();
-            }
-            if (compiler_failed) reply["reset_required"] = true;
             shgrep::repl_ipc::write(channel_out.value, reply);
-            // The complete error response is sent before shutdown; no later cell reaches this interpreter.
-            if (native->failed() || compiler_failed) return 1;
         }
     } catch (const std::exception& error) {
+#if defined(_WIN32)
         if (channel_out.value) {
+#else
+        if (channel_out.value >= 0) {
+#endif
             try { shgrep::repl_ipc::write(channel_out.value, J::Object{
                 {"kind", "fatal"}, {"ok", false}, {"error", error.what()}}); } catch (...) {}
         }
@@ -846,6 +1631,7 @@ extern "C" int shgrep_cell_capture(intptr_t output, int* consumed) {
 }
 
 namespace {
+#if defined(_WIN32)
 std::string crash_address(const void* pointer) {
     char formatted[64];
     std::snprintf(formatted, sizeof(formatted), "%p", pointer);
@@ -896,8 +1682,6 @@ int report_worker_exception(EXCEPTION_POINTERS* exception) noexcept {
         for (USHORT i = 0; i < count; ++i)
             detail += "\n  " + std::to_string(i) + ": " + crash_address(frames[i]);
         if (!count) detail += " unavailable";
-        if (emission_context && !emission_context->empty())
-            detail += "\nNative emission context:\n" + *emission_context;
         if (channel_out.value)
             shgrep::repl_ipc::write(channel_out.value, J::Object{
                 {"kind", "fatal"}, {"ok", false}, {"error", std::move(detail)}});
@@ -915,21 +1699,58 @@ int run_guarded_worker_session() {
         return 1;
     }
 }
+
+#endif // Windows exception reporting
 } // namespace
 
 int shgrep::run_compiler_worker() {
+#if defined(__linux__)
+    // Limit each isolated worker before LLVM parses or executes user code.
+    const rlimit memory{1ull << 30, 1ull << 30};
+    const rlimit core{0, 0};
+    if (::setrlimit(RLIMIT_AS, &memory) != 0 || ::setrlimit(RLIMIT_CORE, &core) != 0)
+        throw std::runtime_error("cannot apply C++ worker resource limits");
+#endif
     int result = 1;
-    // The interpreter and both TLS/global teardown stay on this persistent
-    // execution thread. Windows performs the remaining thread notifications
-    // after explicit CRT TLS destruction and global cleanup have completed.
-    // Parsing the bootstrap headers needs Clang's requested compiler stack.
-    llvm::thread execution(std::optional<unsigned>{static_cast<unsigned>(clang::DesiredStackSize)}, [&] {
-        clang::noteBottomOfStack();
-        result = run_guarded_worker_session();
-    });
-    if (!execution.joinable())
-        throw std::runtime_error("cannot create C++ compiler execution thread");
-    execution.join();
+    // The interpreter and both TLS/global teardown stay on this persistent execution thread. Parsing the bootstrap
+    // headers needs Clang's requested compiler stack. The Cling SDK builds LLVM with LLVM_ENABLE_THREADS=OFF, where
+    // llvm::thread runs its function inline on the caller's stack, so the thread is created here.
+    struct Execution {
+        int* result;
+        static void run(Execution& self) {
+            clang::noteBottomOfStack();
+#if defined(_WIN32)
+            *self.result = run_guarded_worker_session();
+#else
+            *self.result = run_repl_worker_session();
+#endif
+        }
+    } execution{&result};
+#if defined(_WIN32)
+    const HANDLE thread = CreateThread(nullptr, clang::DesiredStackSize, [](void* context) -> DWORD {
+        Execution::run(*static_cast<Execution*>(context));
+        return 0;
+    }, &execution, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!thread)
+        throw std::runtime_error("cannot create C++ compiler execution thread (Windows error " +
+                                 std::to_string(GetLastError()) + ")");
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+#else
+    pthread_attr_t attributes;
+    if (int error = ::pthread_attr_init(&attributes))
+        throw std::system_error(error, std::generic_category(), "cannot create C++ compiler execution thread");
+    pthread_t thread;
+    int error = ::pthread_attr_setstacksize(&attributes, clang::DesiredStackSize);
+    if (!error)
+        error = ::pthread_create(&thread, &attributes, [](void* context) -> void* {
+            Execution::run(*static_cast<Execution*>(context));
+            return nullptr;
+        }, &execution);
+    ::pthread_attr_destroy(&attributes);
+    if (error) throw std::system_error(error, std::generic_category(), "cannot create C++ compiler execution thread");
+    ::pthread_join(thread, nullptr);
+#endif
     interpreter = nullptr;
     return result;
 }

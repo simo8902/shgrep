@@ -2,7 +2,20 @@
 #include "process.hpp"
 #include <cwchar>
 #include "files.hpp"
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include "native_unicode.hpp"
+#include "filesystem_posix.hpp"
+#include "process_posix.hpp"
+#include "native_io.hpp"
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -33,6 +46,7 @@ constexpr size_t kProjectBytes = 16u << 20;
 constexpr auto kConfigureTimeout = std::chrono::minutes(15);
 constexpr uint64_t kSeed = 14695981039346656037ull;
 
+#if defined(_WIN32)
 struct Handle {
     HANDLE h = nullptr;
     Handle() = default;
@@ -46,24 +60,50 @@ struct Handle {
     }
     bool valid() const { return h && h != INVALID_HANDLE_VALUE; }
 };
+#endif
 
 std::string utf8(const std::wstring& s) {
+#if defined(__linux__)
+    return unicode::utf8(s);
+#else
+
     if (s.empty()) return {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
     std::string out(static_cast<size_t>(n), 0);
     WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
     return out;
+#endif
 }
 std::wstring wide(const std::string& s) {
+#if defined(__linux__)
+    return unicode::wide(s);
+#else
+
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
     std::wstring out(static_cast<size_t>(n), 0);
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
     return out;
+#endif
 }
 std::wstring lower(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     return s;
+}
+std::wstring path_text(const fs::path& path) {
+#if defined(__linux__)
+    return unicode::wide(path.native());
+#else
+    return path.wstring();
+#endif
+}
+
+std::wstring path_key(const fs::path& path) {
+#if defined(__linux__)
+    return path_text(path);
+#else
+    return lower(path_text(path));
+#endif
 }
 std::string lower_ascii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -71,16 +111,26 @@ std::string lower_ascii(std::string s) {
 }
 // Paths handed to cmake, clangd and status output carry no \\?\ prefix.
 fs::path plain(const fs::path& path) {
+#if defined(__linux__)
+    return path;
+#else
+
     const std::wstring p = path.wstring();
     if (p.starts_with(L"\\\\?\\UNC\\")) return fs::path(L"\\\\" + p.substr(8));
     if (p.starts_with(L"\\\\?\\")) return fs::path(p.substr(4));
     return path;
+#endif
 }
-std::wstring extended(const fs::path& path) {
+fs::path extended(const fs::path& path) {
+#if defined(__linux__)
+    return path;
+#else
+
     const std::wstring p = path.wstring();
     if (p.starts_with(L"\\\\?\\")) return p;
     if (p.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + p.substr(2);
     return L"\\\\?\\" + p;
+#endif
 }
 uint64_t mix(uint64_t h, std::string_view s) {
     for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
@@ -95,23 +145,39 @@ std::string hex(uint64_t v) {
 
 struct Stamp { uint64_t size = 0, time = 0; bool exists = false; };
 Stamp stamp(const fs::path& path) {
+#if defined(__linux__)
+    struct stat data{};
+    if (lstat(path.c_str(), &data) != 0 || !S_ISREG(data.st_mode) || data.st_size < 0) return {};
+    return {static_cast<uint64_t>(data.st_size),
+        static_cast<uint64_t>(data.st_mtim.tv_sec) * 1000000000ull +
+        static_cast<uint64_t>(data.st_mtim.tv_nsec), true};
+#else
+
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(extended(path).c_str(), GetFileExInfoStandard, &data) ||
         (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
     return {(static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow,
             (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime, true};
+#endif
 }
 // Names, sizes and write times of build inputs; any edit, addition or removal changes it.
 std::string inputs_fingerprint(const std::vector<fs::path>& files) {
     uint64_t h = kSeed;
     for (const auto& file : files) {
         const Stamp s = stamp(file);
-        h = mix(h, utf8(lower(file.wstring())));
+        h = mix(h, utf8(path_key(file)));
         h = mix(h, std::to_string(s.size) + ":" + std::to_string(s.time));
     }
     return hex(h);
 }
 std::string read_text(const fs::path& path, size_t limit = 4096) {
+#if defined(__linux__)
+    try {
+        posix_fs::Descriptor file(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        if (file.value < 0) return {};
+        return posix_fs::read_all(file.value, limit);
+    } catch (const std::runtime_error&) { return {}; }
+#else
     std::ifstream in(extended(path), std::ios::binary);
     if (!in) return {};
     std::string text;
@@ -120,6 +186,7 @@ std::string read_text(const fs::path& path, size_t limit = 4096) {
     text.resize(static_cast<size_t>(in.gcount()));
     if (text.size() > limit) return {};
     return text;
+#endif
 }
 // SAFETY: every file and folder shgrep makes below <root>\.shgrep\lsp-state\cpp goes through files.cpp's metadata
 //   writers (write_workspace_metadata and its siblings): root checks, no-link traversal from the root's handle and
@@ -137,6 +204,34 @@ struct Budget {
 
 // Windows compilation databases use CRT quoting: backslashes are special only before a double quote.
 J::Array command_arguments(std::string_view command) {
+#if defined(__linux__)
+    // Compilation databases contain quoted argv, never shell expansion.
+    J::Array result;
+    std::string argument;
+    char quote = 0;
+    bool started = false;
+    for (size_t at = 0; at < command.size(); ++at) {
+        const char c = command[at];
+        if (!quote && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) {
+            if (started) { result.emplace_back(std::move(argument)); argument.clear(); started = false; }
+            continue;
+        }
+        if (c == '\\' && quote != '\'') {
+            if (++at == command.size()) throw std::runtime_error("trailing escape in compile database command");
+            const char next = command[at];
+            if (!quote || next == '"' || next == '\\' || next == '$' || next == '`' || next == '\n') {
+                if (next != '\n') { argument += next; started = true; }
+            } else { argument += c; argument += next; started = true; }
+        } else if ((c == '"' || c == '\'') && (!quote || quote == c)) {
+            quote = quote ? 0 : c;
+            started = true;
+        } else { argument += c; started = true; }
+    }
+    if (quote) throw std::runtime_error("unterminated quote in compile database command");
+    if (started) result.emplace_back(std::move(argument));
+    return result;
+#else
+
     J::Array result;
     size_t p = 0;
     while (p < command.size()) {
@@ -163,83 +258,179 @@ J::Array command_arguments(std::string_view command) {
         result.emplace_back(std::move(argument));
     }
     return result;
+
+#endif
 }
 struct CompilePathLess {
     bool operator()(const std::wstring& a, const std::wstring& b) const {
+#if defined(__linux__)
+        return a < b;
+#else
         return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+#endif
     }
 };
-struct CombinedDatabase {
-    J::Array entries;
-    J::Object changes;
-    J::Array paths;
-    std::string fingerprint;
+// One compilation database's commands for files inside the configured roots.
+struct FilteredDatabase {
+    fs::path database;      // where the commands came from
+    J::Array entries;       // kept commands, with an absolute directory and file
+    uint64_t dropped = 0;   // commands naming a file outside the roots
     uint64_t duplicates = 0;
+    std::string error;      // why the database cannot be used, when it cannot
 };
-CombinedDatabase combine_databases(const fs::path& root, std::vector<fs::path> databases, bool virtual_commands,
-                                   const Budget& budget) {
-    // CONTRACT: the workspace database wins conflicts. Otherwise the newest configuration wins for each file;
-    //   commands for unrelated projects are retained regardless of which database was written last.
-    const fs::path root_database = root / L"compile_commands.json";
-    std::map<fs::path, Stamp> stamps;
-    for (const auto& database : databases) stamps.emplace(database, stamp(database));
-    std::sort(databases.begin(), databases.end(), [&](const fs::path& a, const fs::path& b) {
-        const bool ar = lower(a.wstring()) == lower(root_database.wstring());
-        const bool br = lower(b.wstring()) == lower(root_database.wstring());
-        if (ar != br) return ar;
-        const auto at = stamps.at(a).time, bt = stamps.at(b).time;
-        return at != bt ? at > bt : lower(a.wstring()) < lower(b.wstring());
-    });
-    CombinedDatabase combined;
+std::wstring directory_key(const fs::path& path) {
+    std::wstring key = path_key(path);
+    while (key.size() > 1 && (key.back() == L'\\' || key.back() == L'/')) key.pop_back();
+    return key;
+}
+bool under_roots(const std::wstring& file, const std::vector<std::wstring>& roots) {
+    for (const auto& root : roots) {
+        if (file == root) return true;
+        if (file.size() <= root.size() || file.compare(0, root.size(), root) != 0) continue;
+        const wchar_t next = file[root.size()];
+        if (next == L'\\' || next == L'/') return true;
+    }
+    return false;
+}
+// CONTRACT: a command is kept only when it names a file inside the roots. A command for code the request cannot read is
+//   not a capability, it is index time, so it is dropped and counted. Kept commands carry an absolute directory and
+//   file, and one command per file survives.
+FilteredDatabase filter_database(const fs::path& database, const std::vector<std::wstring>& roots, const Budget& budget) {
+    FilteredDatabase result;
+    result.database = database;
+    constexpr size_t database_bytes = 256u << 20;
+    const Stamp size = stamp(database);
+    if (!size.exists) { result.error = "compile database is gone"; return result; }
+    if (size.size > database_bytes) { result.error = "compile database is larger than 256 MiB"; return result; }
+    const std::string bytes = read_text(database, static_cast<size_t>(size.size));
+    if (bytes.empty()) { result.error = "compile database cannot be read"; return result; }
+    const J parsed = J::parse(bytes);
+    if (!std::holds_alternative<J::Array>(parsed.value)) { result.error = "compile database is not an array"; return result; }
     std::set<std::wstring, CompilePathLess> seen;
-    uint64_t hash = kSeed;
-    size_t total_bytes = 0;
-    constexpr size_t database_bytes = 256u << 20, total_limit = 512u << 20;
+    for (const auto& entry : parsed.array()) {
+        budget.check();
+        auto fields = entry.object();
+        const auto directory_it = fields.find("directory"), file_it = fields.find("file");
+        if (directory_it == fields.end() || file_it == fields.end()) {
+            result.error = "a command has no directory or file";
+            return result;
+        }
+        fs::path directory = fs::u8path(directory_it->second.string());
+        fs::path file = fs::u8path(file_it->second.string());
+        if (directory.empty() || file.empty()) { result.error = "a command has an empty directory or file"; return result; }
+        if (directory.is_relative()) directory = database.parent_path() / directory;
+        directory = plain(directory).lexically_normal();
+        if (file.is_relative()) file = directory / file;
+        file = plain(file).lexically_normal();
+        const auto args = fields.find("arguments"), command = fields.find("command");
+        if (args == fields.end() && command == fields.end()) {
+            result.error = "a command has no arguments or command";
+            return result;
+        }
+        if (args != fields.end()) {
+            if (args->second.array().empty()) { result.error = "a command has empty arguments"; return result; }
+            for (const auto& argument : args->second.array()) (void)argument.string();
+        } else if (command->second.string().empty()) { result.error = "a command is empty"; return result; }
+        if (!under_roots(path_key(file), roots)) { ++result.dropped; continue; }
+        if (!seen.insert(path_key(file)).second) { ++result.duplicates; continue; }
+        if (seen.size() > 1000000) { result.error = "the database has more than one million files"; return result; }
+        fields["directory"] = utf8(path_text(directory));
+        fields["file"] = utf8(path_text(file));
+        result.entries.push_back(std::move(fields));
+    }
+    return result;
+}
+// CONTRACT: a root has one database, and each file inside the roots has one command. The workspace's own
+//   compile_commands.json wins the files it names, then the newest database naming the rest, so two builds of one tree
+//   never become two entries for one file. Commands for files outside the roots are dropped and counted: an index of
+//   code the request cannot read is only cost. A database that cannot be parsed is reported and skipped, not fatal.
+struct ResolvedDatabase {
+    J::Array entries;       // one command per file inside the roots, in path order
+    fs::path single;        // the workspace database covering the most in-root files, for --read-only
+    uint64_t dropped = 0;   // commands naming a file outside the roots
+    uint64_t conflicts = 0; // commands for a file another database already covered
+};
+ResolvedDatabase resolve_database(const fs::path& root, const std::vector<fs::path>& databases,
+                                  const std::vector<std::wstring>& roots, const Budget& budget, J::Array& sources) {
+    ResolvedDatabase result;
+    const std::wstring root_database = path_key(root / L"compile_commands.json");
+    struct Candidate { fs::path path; FilteredDatabase filtered; uint64_t written = 0; };
+    std::vector<Candidate> candidates;
+    size_t single_files = 0;
+    uint64_t single_written = 0;
     for (const auto& database : databases) {
         budget.check();
-        const Stamp size = stamp(database);
-        if (!size.exists) throw std::runtime_error("compile database disappeared: " + utf8(database.wstring()));
-        if (size.size > database_bytes || size.size > total_limit - total_bytes)
-            throw std::runtime_error("compile databases exceed the 256 MiB per-file / 512 MiB total metadata limit");
-        const std::string bytes = read_text(database, static_cast<size_t>(size.size));
-        if (bytes.empty()) throw std::runtime_error("cannot read compile database: " + utf8(database.wstring()));
-        total_bytes += bytes.size();
-        hash = mix(mix(hash, utf8(database.wstring())), bytes);
-        const J parsed = J::parse(bytes);
-        combined.paths.emplace_back(utf8(database.wstring()));
-        for (const auto& entry : parsed.array()) {
+        Candidate candidate{database, filter_database(database, roots, budget), stamp(database).time};
+        J::Object row{{"path", utf8(path_text(database))},
+                      {"files", static_cast<uint64_t>(candidate.filtered.entries.size())},
+                      {"outside", candidate.filtered.dropped}};
+        if (!candidate.filtered.error.empty()) row["error"] = candidate.filtered.error;
+        sources.push_back(std::move(row));
+        if (!candidate.filtered.error.empty() || candidate.filtered.entries.empty()) continue;
+        const size_t files = candidate.filtered.entries.size();
+        if (result.single.empty() || files > single_files || (files == single_files && candidate.written > single_written)) {
+            result.single = database;
+            single_files = files;
+            single_written = candidate.written;
+        }
+        candidates.push_back(std::move(candidate));
+    }
+    if (candidates.empty()) return result;
+    std::stable_sort(candidates.begin(), candidates.end(), [&](const Candidate& a, const Candidate& b) {
+        const bool ar = path_key(a.path) == root_database, br = path_key(b.path) == root_database;
+        if (ar != br) return ar;
+        if (a.written != b.written) return a.written > b.written;
+        return path_key(a.path) < path_key(b.path);
+    });
+    std::map<std::wstring, J::Object, CompilePathLess> chosen;
+    for (const auto& candidate : candidates) {
+        budget.check();
+        result.dropped += candidate.filtered.dropped;
+        for (const auto& entry : candidate.filtered.entries) {
             auto fields = entry.object();
-            const auto directory_it = fields.find("directory"), file_it = fields.find("file");
-            if (directory_it == fields.end() || file_it == fields.end())
-                throw std::runtime_error("compile database entry requires directory and file: " + utf8(database.wstring()));
-            fs::path directory = fs::path(wide(directory_it->second.string()));
-            fs::path file = fs::path(wide(file_it->second.string()));
-            if (directory.empty() || file.empty()) throw std::runtime_error("compile database directory/file is empty");
-            if (directory.is_relative()) directory = database.parent_path() / directory;
-            directory = plain(directory).lexically_normal();
-            if (file.is_relative()) file = directory / file;
-            file = plain(file).lexically_normal();
-            const auto args = fields.find("arguments"), command = fields.find("command");
-            if (args == fields.end() && command == fields.end())
-                throw std::runtime_error("compile database entry requires arguments or command: " + utf8(database.wstring()));
-            if (args != fields.end()) {
-                if (args->second.array().empty()) throw std::runtime_error("compile database arguments is empty");
-                for (const auto& argument : args->second.array()) (void)argument.string();
-            } else if (command->second.string().empty()) throw std::runtime_error("compile database command is empty");
-            if (!seen.insert(file.wstring()).second) { ++combined.duplicates; continue; }
-            if (seen.size() > 1000000) throw std::runtime_error("compile databases exceed one million distinct files");
-            fields["directory"] = utf8(directory.wstring());
-            fields["file"] = utf8(file.wstring());
-            if (virtual_commands) {
-                J::Array arguments = args != fields.end() ? args->second.array() : command_arguments(command->second.string());
-                if (arguments.empty()) throw std::runtime_error("compile database command has no arguments");
-                combined.changes[utf8(file.wstring())] = J::Object{
-                    {"workingDirectory", utf8(directory.wstring())}, {"compilationCommand", std::move(arguments)}};
-            } else combined.entries.emplace_back(std::move(fields));
+            const std::string file = fields.at("file").string();
+            if (!chosen.emplace(path_key(fs::u8path(file)), std::move(fields)).second) ++result.conflicts;
         }
     }
-    combined.fingerprint = hex(hash);
-    return combined;
+    for (auto& [key, entry] : chosen) {
+        (void)key;
+        result.entries.push_back(std::move(entry));
+    }
+    return result;
+}
+struct MaterializedDatabase {
+    fs::path path;        // the file clangd is told to use
+    std::string digest;   // content identity of the resolved commands
+    uint64_t kept = 0;
+};
+// CONTRACT: whatever produced the commands, clangd gets one file at one path, <root>/.shgrep/lsp-state/cpp/
+//   compile_commands.json. A stable path keeps clangd's project shards (.cache/clangd/index) in one place when the
+//   workspace switches from an existing database to a configured or generated one, and the digest makes a rewrite with
+//   unchanged flags a no-op, so the index outlives a build. When the file cannot be written, clangd reads the workspace
+//   database `fallback` names instead and the status says why.
+MaterializedDatabase materialize_database(const fs::path& base, const J::Array& entries, const fs::path& fallback,
+                                          const SearchContext& context, J::Object& status) {
+    MaterializedDatabase result;
+    result.kept = entries.size();
+    if (entries.empty()) return result;
+    const std::string body = J(entries).dump();
+    result.digest = hex(mix(kSeed, body));
+    const fs::path target = base / L"compile_commands.json";
+    if (read_text(base / L"compile_commands.digest", result.digest.size()) == result.digest &&
+        read_text(target, body.size()) == body) {
+        result.path = target;
+        return result;
+    }
+    try {
+        write_workspace_metadata(context, target, body);
+        write_workspace_metadata(context, base / L"compile_commands.digest", result.digest);
+        result.path = target;
+    } catch (const std::exception& e) {
+        // A read-only mount or a filesystem without RENAME_NOREPLACE: clangd reads the workspace's own file.
+        status["storage"] = std::string("not materialized (") + e.what() + "); clangd reads " + utf8(path_text(fallback));
+        result.path = fallback;
+    }
+    return result;
 }
 
 // Bounded structural walk for build metadata. Unlike source walks it enters .gitignore'd build folders, because
@@ -252,6 +443,52 @@ bool skipped_folder(const std::wstring& name) {
 }
 void scan_folder(const fs::path& folder, int depth, bool build_tree, Layout& layout, size_t& folders,
                  const Budget& budget) {
+#if defined(__linux__)
+    // Relative descriptors prevent entering a replaced directory through a link.
+    posix_fs::Descriptor root;
+    try { root = posix_fs::open_directory(folder); }
+    catch (const std::runtime_error&) { return; }
+    const auto walk = [&](auto&& self, int directory, const fs::path& path, int level, bool built) -> void {
+        budget.check();
+        if (++folders > kScanFolders) return;
+        std::vector<posix_fs::Entry> entries;
+        try { entries = posix_fs::entries(directory, [&] { budget.check(); }); }
+        catch (const std::runtime_error&) { budget.check(); return; }
+        built = built || std::any_of(entries.begin(), entries.end(), [](const auto& entry) {
+            return entry.metadata.regular() && entry.name == "CMakeCache.txt";
+        });
+        std::vector<std::string> children;
+        for (const auto& entry : entries) {
+            budget.check();
+            if (entry.metadata.link()) continue;
+            try { (void)unicode::decode(entry.name); }
+            catch (const std::runtime_error&) { continue; }
+            const fs::path child = path / entry.name;
+            if (entry.metadata.directory()) {
+                if (level >= kScanDepth || skipped_folder(wide(entry.name))) continue;
+                children.push_back(entry.name);
+            } else if (entry.metadata.regular()) {
+                if (entry.name == "compile_commands.json") layout.databases.push_back(child);
+                else if (built) continue;
+                else if (entry.name == "CMakeLists.txt" || entry.name == "CMakePresets.json" ||
+                    entry.name == "CMakeUserPresets.json" || entry.name.ends_with(".cmake"))
+                    layout.cmake_inputs.push_back(child);
+                else if (entry.name.ends_with(".vcxproj")) layout.projects.push_back(child);
+            }
+        }
+        // Collect this folder's metadata before spending the budget in children.
+        for (const auto& name : children) {
+            budget.check();
+            if (folders >= kScanFolders) break;
+            posix_fs::Descriptor sub;
+            try { sub = posix_fs::child_directory(directory, name); }
+            catch (const std::runtime_error&) { continue; }
+            self(self, sub.value, path / name, level + 1, built);
+        }
+    };
+    walk(walk, root.value, folder, depth, build_tree);
+#else
+
     budget.check();
     if (++folders > kScanFolders) return;
     WIN32_FIND_DATAW data;
@@ -285,8 +522,11 @@ void scan_folder(const fs::path& folder, int depth, bool build_tree, Layout& lay
         else if (n.ends_with(L".vcxproj")) layout.projects.push_back(folder / name);
     }
     for (const auto& child : children) scan_folder(child, depth + 1, build_tree, layout, folders, budget);
+
+#endif
 }
 
+#if defined(_WIN32)
 Handle null_device(bool write) {
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     return Handle(CreateFileW(L"NUL", write ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -376,14 +616,44 @@ std::optional<std::string> run_capture(const std::wstring& command, std::chrono:
     return out;
 }
 
+#endif
+
 // The CMake configure needs MSVC's environment; Visual Studio ships cmake.exe and ninja.exe with its C++ CMake tools.
 struct Toolchain { fs::path vcvars, cmake, ninja; std::string problem; };
 fs::path on_path(const wchar_t* name) {
+#if defined(__linux__)
+    const std::string file = utf8(name);
+    const char* configured = std::getenv("PATH");
+    const std::string search = configured ? configured : "/usr/bin:/bin";
+    for (size_t begin = 0;;) {
+        const size_t end = search.find(':', begin);
+        const std::string part = search.substr(begin, end == std::string::npos ? end : end - begin);
+        const auto candidate = fs::absolute((part.empty() ? fs::path(".") : fs::path(part)) / file).lexically_normal();
+        struct stat data{};
+        if (stat(candidate.c_str(), &data) == 0 && S_ISREG(data.st_mode) && access(candidate.c_str(), X_OK) == 0)
+            return candidate;
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    return {};
+#else
+
     wchar_t buffer[MAX_PATH];
     const DWORD n = SearchPathW(nullptr, name, nullptr, MAX_PATH, buffer, nullptr);
     return n && n < MAX_PATH ? fs::path(std::wstring(buffer, n)) : fs::path{};
+
+#endif
 }
 Toolchain find_toolchain() {
+#if defined(__linux__)
+    Toolchain tools;
+    tools.cmake = on_path(L"cmake");
+    tools.ninja = on_path(L"ninja");
+    if (tools.cmake.empty()) tools.problem = "cmake not found on PATH";
+    else if (tools.ninja.empty()) tools.problem = "ninja not found on PATH";
+    return tools;
+#else
+
     Toolchain tools;
     wchar_t base[MAX_PATH];
     const DWORD n = GetEnvironmentVariableW(L"ProgramFiles(x86)", base, MAX_PATH);
@@ -407,6 +677,8 @@ Toolchain find_toolchain() {
     else if (tools.cmake.empty()) tools.problem = "cmake.exe not found (install Visual Studio's C++ CMake tools)";
     else if (tools.ninja.empty()) tools.problem = "ninja.exe not found (install Visual Studio's C++ CMake tools)";
     return tools;
+
+#endif
 }
 const Toolchain& toolchain() {
     static const Toolchain tools = find_toolchain();
@@ -427,8 +699,11 @@ struct RootState {
     CompileSetup cached;
     Fallback fallback;
     std::string cmake_note;
+    Clock::time_point cmake_retry{};
     std::thread worker;
+#if defined(_WIN32)
     HANDLE job = nullptr;  // the running configure, so shutdown can end it
+#endif
     std::atomic_bool stopping{false};
 };
 struct Registry {
@@ -438,7 +713,9 @@ struct Registry {
         for (auto& [key, state] : roots) {
             (void)key;
             state->stopping = true;
+#if defined(_WIN32)
             { std::lock_guard lock(state->mutex); if (state->job) TerminateJobObject(state->job, 1); }
+#endif
             if (state->worker.joinable()) state->worker.join();
         }
     }
@@ -455,7 +732,41 @@ void configure(const std::shared_ptr<RootState>& state, const fs::path& root, co
     const fs::path out = base / L"cmake";
     const Toolchain& tools = toolchain();
     std::string note;
-    bool ok = false;
+    bool ok = false, configure_error = false;
+#if defined(__linux__)
+    try {
+        create_workspace_metadata_directory(context, out);
+        posix_fs::Descriptor log(create_workspace_metadata_log(context, base / "cmake.log"));
+        if (!state->stopping) {
+            PosixProcess process({tools.cmake.native(), "-S", root.native(), "-B", out.native(),
+                "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + tools.ninja.native(),
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCMAKE_BUILD_TYPE=Debug",
+                "-DFETCHCONTENT_FULLY_DISCONNECTED=ON", "-DVCPKG_MANIFEST_INSTALL=OFF",
+                "-DCPM_USE_LOCAL_PACKAGES=ON"}, root, {}, true, log.value);
+            process.input.reset();
+            const auto deadline = Clock::now() + kConfigureTimeout;
+            while (!process.poll()) {
+                if (state->stopping) { process.terminate(); break; }
+                if (Clock::now() >= deadline) {
+                    process.terminate();
+                    note = "CMake configure timed out";
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            ok = note.empty() && !state->stopping && process.exit_code() == 0 &&
+                stamp(out / "compile_commands.json").exists;
+            if (!ok && note.empty()) {
+                configure_error = true;
+                note = "CMake configure failed; see .shgrep/lsp-state/cpp/cmake.log";
+            }
+            if (!native_io::flush(log.value) && note.empty()) {
+                note = "cannot flush CMake log: " + std::string(std::strerror(errno));
+                ok = false;
+            }
+        }
+    } catch (const std::exception& e) { note = e.what(); }
+#else
     Handle log;
     // The folders and cmake.log are shgrep's (SAFETY above). CMake then writes its build tree below `out` by path,
     // as any configure of the workspace's CMakeLists.txt runs that workspace's own code.
@@ -479,19 +790,36 @@ void configure(const std::shared_ptr<RootState>& state, const fs::path& root, co
             const auto deadline = Clock::now() + kConfigureTimeout;
             while (WaitForSingleObject(process.h, 250) == WAIT_TIMEOUT) {
                 if (state->stopping) break;
-                if (Clock::now() >= deadline) { TerminateJobObject(job.h, 1); note = "CMake configure timed out"; break; }
+                if (Clock::now() >= deadline) {
+                    TerminateJobObject(job.h, 1);
+                    note = "CMake configure timed out";
+                    break;
+                }
             }
             { std::lock_guard lock(state->mutex); state->job = nullptr; }
             DWORD code = 1;
-            GetExitCodeProcess(process.h, &code);
-            ok = note.empty() && code == 0 && stamp(out / L"compile_commands.json").exists;
-            if (!ok && note.empty()) note = "CMake configure failed; see .shgrep/lsp-state/cpp/cmake.log";
+            const bool exited = GetExitCodeProcess(process.h, &code) && code != STILL_ACTIVE;
+            ok = note.empty() && exited && code == 0 && stamp(out / L"compile_commands.json").exists;
+            if (!ok && note.empty()) {
+                configure_error = exited;
+                note = "CMake configure failed; see .shgrep/lsp-state/cpp/cmake.log";
+            }
         }
     }
+
+#endif
     if (state->stopping) return;
-    // Remember the inputs either way: success marks the database current, failure is not retried until they change.
-    try { write_workspace_metadata(context, base / (ok ? L"cmake.inputs" : L"cmake.failed"), inputs); } catch (...) {}
+    // Persist deterministic failures only. A timeout gets a process-local retry delay.
+    if (ok || configure_error) {
+        try {
+            write_workspace_metadata(context, base / (ok ? L"cmake.inputs" : L"cmake.failed"),
+                                     ok ? inputs : "configure-error:" + inputs);
+        } catch (const std::exception& error) {
+            if (note.empty()) note = error.what();
+        }
+    }
     std::lock_guard lock(state->mutex);
+    state->cmake_retry = !ok && !configure_error ? Clock::now() + kFallbackRescan : Clock::time_point{};
     state->cmake_running = false;
     state->cmake_note = ok ? "" : note;
     state->cached_ready = false;
@@ -503,7 +831,12 @@ void start_configure(const std::shared_ptr<RootState>& state, const fs::path& ro
     if (state->worker.joinable()) state->worker.join();  // the previous run already cleared cmake_running
     state->cmake_running = true;
     state->cmake_note.clear();
-    state->worker = std::thread([state, root, inputs, context] { configure(state, root, inputs, context); });
+    try {
+        state->worker = std::thread([state, root, inputs, context] { configure(state, root, inputs, context); });
+    } catch (...) {
+        state->cmake_running = false;
+        throw;
+    }
 }
 
 // .vcxproj reading: the Debug|x64 ClCompile settings and every ClCompile item. Property sheets and MSBuild
@@ -575,9 +908,15 @@ struct Project {
         return value;
     }
     std::string absolute(const std::string& value) const {
-        fs::path path = wide(value);
-        if (path.is_relative()) path = fs::path(wide(folder)) / path;
-        return utf8(path.lexically_normal().wstring());
+        std::string spelling = value;
+#if defined(__linux__)
+        std::replace(spelling.begin(), spelling.end(), '\\', '/');
+        if (spelling.size() > 1 && spelling[1] == ':')
+            throw std::runtime_error("Windows drive path in .vcxproj is unavailable on Linux");
+#endif
+        fs::path path = fs::u8path(spelling);
+        if (path.is_relative()) path = fs::u8path(folder) / path;
+        return utf8(path_text(path.lexically_normal()));
     }
 };
 std::string standard(const std::string& value) {
@@ -591,7 +930,7 @@ void read_project(const fs::path& path, const fs::path& root, J::Array& entries,
     std::string text = read_text(path, kProjectBytes);
     if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
     if (text.empty()) return;
-    const Project project{utf8(path.parent_path().wstring()), utf8(root.wstring()), utf8(path.stem().wstring())};
+    const Project project{utf8(path_text(path.parent_path())), utf8(path_text(root)), utf8(path_text(path.stem()))};
     std::string settings;
     int best = -1;
     for (size_t at = text.find("<ItemDefinitionGroup"); at != std::string::npos; at = text.find("<ItemDefinitionGroup", at + 1)) {
@@ -619,8 +958,8 @@ void read_project(const fs::path& path, const fs::path& root, J::Array& entries,
         at = end;
         if (!value || value->find_first_of("*?") != std::string::npos) continue;
         const std::string file = project.absolute(*value);
-        const std::string extension = lower_ascii(utf8(fs::path(wide(file)).extension().wstring()));
-        if (!sources.contains(extension) || !seen.insert(lower(wide(file))).second) continue;
+        const std::string extension = lower_ascii(utf8(path_text(fs::u8path(file).extension())));
+        if (!sources.contains(extension) || !seen.insert(path_key(fs::u8path(file))).second) continue;
         const bool c = extension == ".c";
         J::Array arguments{"cl.exe", "/nologo", "/EHsc", c ? "/TC" : "/TP"};
         const std::string& language = c ? c_standard : cpp_standard;
@@ -655,7 +994,7 @@ Fallback scan_fallback(const fs::path& root, const SearchContext& context, const
     static const std::set<std::string> header_types{".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"};
     std::vector<std::string> files;
     try {
-        files = source_paths(context, utf8(root.wstring()),
+        files = source_paths(context, utf8(path_text(root)),
                              {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".c", ".cc", ".cpp", ".cxx", ".c++"},
                              std::min(budget.deadline, Clock::now() + std::chrono::seconds(30)), budget.cancelled);
     } catch (const std::exception&) {
@@ -665,24 +1004,35 @@ Fallback scan_fallback(const fs::path& root, const SearchContext& context, const
     Fallback result;
     std::vector<std::string> headers;
     for (auto& file : files) {
-        const std::string clean = utf8(plain(fs::path(wide(file))).wstring());
-        if (header_types.contains(lower_ascii(utf8(fs::path(wide(clean)).extension().wstring())))) headers.push_back(clean);
+        const std::string clean = utf8(path_text(plain(fs::u8path(file))));
+        if (header_types.contains(lower_ascii(utf8(path_text(fs::u8path(clean).extension()))))) headers.push_back(clean);
         else result.sources.push_back(clean);
     }
-    const std::wstring top = lower(root.lexically_normal().wstring());
+    const std::wstring top = path_key(root.lexically_normal());
     std::map<std::pair<size_t, std::wstring>, fs::path> folders;  // shallow folders first
     for (const auto& header : headers) {
-        for (fs::path folder = fs::path(wide(header)).parent_path(); ; folder = folder.parent_path()) {
-            const std::wstring key = lower(folder.lexically_normal().wstring());
+        for (fs::path folder = fs::u8path(header).parent_path(); ; folder = folder.parent_path()) {
+            const std::wstring key = path_key(folder.lexically_normal());
+#if defined(__linux__)
+            if (key != top && (!key.starts_with(top) ||
+                (top.back() != L'/' && key[top.size()] != L'/'))) break;
+#else
             if (!key.starts_with(top)) break;
-            const auto depth = static_cast<size_t>(std::count(key.begin() + static_cast<std::ptrdiff_t>(top.size()), key.end(), L'\\'));
+#endif
+            const auto depth = static_cast<size_t>(std::count(key.begin() + static_cast<std::ptrdiff_t>(top.size()), key.end(),
+#if defined(__linux__)
+                L'/'
+#else
+                L'\\'
+#endif
+            ));
             if (!folders.emplace(std::pair{depth, key}, folder).second || key.size() == top.size()) break;
         }
     }
     for (const auto& [key, folder] : folders) {
         (void)key;
         if (result.flags.size() == kFallbackIncludes) break;
-        result.flags.push_back("-I" + utf8(folder.wstring()));
+        result.flags.push_back("-I" + utf8(path_text(folder)));
     }
     return result;
 }
@@ -696,7 +1046,7 @@ fs::path fallback_database(const fs::path& base, const fs::path& root, const Fal
     if (stamp(database).exists && read_text(base / L"fallback.inputs") == hex(h)) return database;
     J::Array entries;
     for (const auto& source : fallback.sources) {
-        const bool c = lower_ascii(utf8(fs::path(wide(source)).extension().wstring())) == ".c";
+        const bool c = lower_ascii(utf8(path_text(fs::u8path(source).extension()))) == ".c";
         J::Array arguments{c ? "clang" : "clang++"};
         // COMPAT: clang's default is C++17, which misparses newer code until the tree is lost (references then go
         //   missing); C++26, the newest standard, also parses most code written for older ones.
@@ -704,7 +1054,7 @@ fs::path fallback_database(const fs::path& base, const fs::path& root, const Fal
         for (const auto& flag : fallback.flags) arguments.push_back(flag);
         arguments.push_back("-c");
         arguments.push_back(source);
-        entries.push_back(J::Object{{"directory", utf8(root.wstring())}, {"file", source}, {"arguments", std::move(arguments)}});
+        entries.push_back(J::Object{{"directory", utf8(path_text(root))}, {"file", source}, {"arguments", std::move(arguments)}});
     }
     write_workspace_metadata(context, database, J(std::move(entries)).dump());
     write_workspace_metadata(context, base / L"fallback.inputs", hex(h));
@@ -712,6 +1062,7 @@ fs::path fallback_database(const fs::path& base, const fs::path& root, const Fal
 }
 } // namespace
 
+#if defined(_WIN32)
 CapturedProcess capture_process(const std::vector<std::string>& arguments, const fs::path& directory,
     Clock::time_point deadline, const std::shared_ptr<std::atomic_bool>& cancelled, size_t max_output_bytes) {
     if (arguments.empty() || arguments.size() > 256 || arguments.front().empty())
@@ -855,6 +1206,8 @@ CapturedProcess capture_process(const std::vector<std::string>& arguments, const
     return result;
 }
 
+#endif
+
 // SAFETY: environment for every child that may reach a network: language servers and the runtimes they start
 //   (dotnet/MSBuild, node/npm, cargo, deno, uv/pip, PowerShell), and configured compiler/build checks. It disables
 //   telemetry, update checks and package downloads. The firewall rules from tools/egress_firewall.ps1 are the
@@ -876,12 +1229,16 @@ const std::vector<std::pair<std::wstring, std::wstring>>& offline_environment() 
 CompileSetup cpp_compile_setup(const fs::path& workspace, const SearchContext& context, bool cmake_enabled,
                                const std::shared_ptr<std::atomic_bool>& cancelled) {
     const Budget budget{request_deadline(Clock::time_point::max()), cancelled};
+#if defined(__linux__)
+    const fs::path root = fs::absolute(plain(workspace)).lexically_normal();
+#else
     const fs::path root = plain(workspace).lexically_normal();
+#endif
     std::shared_ptr<RootState> state;
     {
         auto& roots = registry();
         std::lock_guard lock(roots.mutex);
-        auto& slot = roots.roots[lower(root.wstring())];
+        auto& slot = roots.roots[path_key(root)];
         if (!slot) slot = std::make_shared<RootState>();
         state = slot;
     }
@@ -897,69 +1254,75 @@ CompileSetup cpp_compile_setup(const fs::path& workspace, const SearchContext& c
     std::sort(layout.projects.begin(), layout.projects.end());
     const fs::path base = root / L".shgrep" / L"lsp-state" / L"cpp";
     J::Object status;
-    std::string source, combined_identity;
+    std::string source;
     fs::path database;
     J::Object initialization;
-    bool virtual_database = false;
-    // 1. Preserve every independent project's commands instead of overriding the workspace with one build.
-    if (layout.databases.size() == 1) { database = layout.databases.front(); source = "existing"; }
-    else if (!layout.databases.empty()) {
-        auto combined = combine_databases(root, layout.databases, context.read_only, budget);
-        combined_identity = combined.fingerprint;
-        status["paths"] = std::move(combined.paths);
-        status["duplicate_commands"] = combined.duplicates;
-        status["conflict_policy"] = "workspace database first, then newest database per file";
-        source = "existing (combined)";
-        if (context.read_only) {
-            virtual_database = true;
-            database = layout.databases.front();
-            status["files"] = static_cast<uint64_t>(combined.changes.size());
-            initialization["compilationDatabaseChanges"] = std::move(combined.changes);
-        } else {
-            status["files"] = static_cast<uint64_t>(combined.entries.size());
-            database = base / L"combined" / L"compile_commands.json";
-            const std::string merged = J(std::move(combined.entries)).dump();
-            write_workspace_metadata(context, database, merged);
-        }
-    }
+    // Every command must name a file the request can read, so the roots are the filter for the database as well.
+    std::vector<std::wstring> scope;
+    scope.push_back(directory_key(root));
+    for (const auto& allowed : context.allowed_roots) scope.push_back(directory_key(allowed));
+    // 1. The workspace's own databases feed the root's one database (see resolve_database).
+    std::vector<fs::path> sources;
+    if (!layout.databases.empty()) { sources = layout.databases; source = "existing"; }
     // 2. CMake configure in the background; until it finishes, an older result or the steps below are used.
-    if (database.empty() && stamp(root / L"CMakeLists.txt").exists) {
+    if (sources.empty() && stamp(root / L"CMakeLists.txt").exists) {
         if (!cmake_enabled) status["cmake"] = "disabled by \"cmake_configure\": false in .shgrep/lsp.json";
         else if (context.read_only) status["cmake"] = "skipped: --read-only";
         else {
             const std::string inputs = inputs_fingerprint(layout.cmake_inputs);
             const fs::path generated = base / L"cmake" / L"compile_commands.json";
             const bool present = stamp(generated).exists;
-            if (present && read_text(base / L"cmake.inputs") == inputs) { database = generated; source = "cmake"; }
+            if (present && read_text(base / L"cmake.inputs") == inputs) { sources.push_back(generated); source = "cmake"; }
             else {
-                if (!state->cmake_running && read_text(base / L"cmake.failed") != inputs) start_configure(state, root, inputs, context);
+                if (!state->cmake_running && now >= state->cmake_retry &&
+                    read_text(base / L"cmake.failed") != "configure-error:" + inputs)
+                    start_configure(state, root, inputs, context);
                 status["cmake"] = state->cmake_running ? "configuring in the background; log: .shgrep/lsp-state/cpp/cmake.log"
                                 : state->cmake_note.empty() ? "failed for the current CMake files; see .shgrep/lsp-state/cpp/cmake.log"
                                 : state->cmake_note;
-                if (present) { database = generated; source = "cmake (outdated until the configure finishes)"; }
+                if (present) { sources.push_back(generated); source = "cmake (outdated until the configure finishes)"; }
             }
         }
     }
     // 3. Visual Studio projects.
-    if (database.empty() && !layout.projects.empty() && !context.read_only) {
-        try { database = project_database(base, root, layout.projects, context, budget); source = "vcxproj"; }
+    if (sources.empty() && !layout.projects.empty() && !context.read_only) {
+        try { sources.push_back(project_database(base, root, layout.projects, context, budget)); source = "vcxproj"; }
         catch (const std::exception& e) {
             budget.check();  // a cancelled or timed-out request fails the setup instead of recording a status
             status["vcxproj"] = e.what();
         }
     }
+    // 4. One database for clangd, at one path, identified by the commands it resolves to rather than by a write time: a
+    //    rebuild that computes the same flags keeps the index this server already has.
     std::string identity;
-    if (!database.empty()) {
-        const Stamp s = stamp(database);
-        if (!virtual_database) {
-            initialization["compilationDatabasePath"] = utf8(database.parent_path().wstring());
-            status["path"] = utf8(database.wstring());
+    J::Array candidate_rows;
+    const ResolvedDatabase resolved = resolve_database(root, sources, scope, budget, candidate_rows);
+    if (!candidate_rows.empty()) status["candidates"] = std::move(candidate_rows);
+    if (resolved.dropped) status["dropped_outside"] = resolved.dropped;
+    if (resolved.conflicts) status["duplicate_commands"] = resolved.conflicts;
+    if (!resolved.entries.empty() && context.read_only) {
+        // Nothing is written: clangd reads the workspace database covering the most files inside the roots, and the status
+        // names the commands that stay out of reach.
+        database = resolved.single;
+        identity = source + "|read-only|" + hex(mix(kSeed, J(resolved.entries).dump()));
+        initialization["compilationDatabasePath"] = utf8(path_text(database.parent_path()));
+        status["path"] = utf8(path_text(database));
+        status["files"] = static_cast<uint64_t>(resolved.entries.size());
+        if (resolved.dropped)
+            status["filter"] = "not applied: --read-only leaves " + std::to_string(resolved.dropped) +
+                               " commands for files outside the roots";
+    } else if (!resolved.entries.empty()) {
+        const MaterializedDatabase materialized = materialize_database(base, resolved.entries, resolved.single, context, status);
+        if (materialized.kept) {
+            database = materialized.path;
+            identity = source + "|" + materialized.digest;
+            initialization["compilationDatabasePath"] = utf8(path_text(database.parent_path()));
+            status["path"] = utf8(path_text(database));
+            status["files"] = materialized.kept;
         }
-        identity = combined_identity.empty()
-            ? source + "|" + utf8(lower(database.wstring())) + "|" + std::to_string(s.size) + ":" + std::to_string(s.time)
-            : source + "|" + combined_identity;
-    } else {
-        // 4. Fallback include paths; recomputed at most once a minute because it walks every C/C++ file.
+    }
+    if (database.empty()) {
+        // 5. Fallback include paths; recomputed at most once a minute because it walks every C/C++ file.
         source = "fallback";
         if (!state->flags_ready || now - state->flags_time >= kFallbackRescan) {
             state->fallback = scan_fallback(root, context, budget);
@@ -973,8 +1336,8 @@ CompileSetup cpp_compile_setup(const fs::path& workspace, const SearchContext& c
         if (!context.read_only && !state->fallback.sources.empty()) {
             try {
                 const fs::path generated = fallback_database(base, root, state->fallback, context);
-                initialization["compilationDatabasePath"] = utf8(generated.parent_path().wstring());
-                status["path"] = utf8(generated.wstring());
+                initialization["compilationDatabasePath"] = utf8(path_text(generated.parent_path()));
+                status["path"] = utf8(path_text(generated));
             } catch (const std::exception& e) { status["fallback"] = e.what(); }
         }
         status["include_dirs"] = static_cast<int64_t>(state->fallback.flags.size());
@@ -986,18 +1349,26 @@ CompileSetup cpp_compile_setup(const fs::path& workspace, const SearchContext& c
     return state->cached;
 }
 
-std::optional<CompileSetup> cpp_compile_setup_cached(const fs::path& workspace) {
+std::optional<CompileSetup> cpp_compile_setup_cached(const fs::path& workspace,
+                                                     const std::shared_ptr<std::atomic_bool>& cancelled) {
+    const Budget budget{request_deadline(Clock::time_point::max()), cancelled};
+#if defined(__linux__)
+    const fs::path root = fs::absolute(plain(workspace)).lexically_normal();
+#else
     const fs::path root = plain(workspace).lexically_normal();
+#endif
     std::shared_ptr<RootState> state;
     {
         auto& roots = registry();
         std::lock_guard lock(roots.mutex);
-        const auto found = roots.roots.find(lower(root.wstring()));
+        const auto found = roots.roots.find(path_key(root));
         if (found == roots.roots.end() || !found->second) return std::nullopt;
         state = found->second;
     }
     // Waits for a scan in progress, so a running clangd's setup is never mistaken for an unprepared one.
-    std::lock_guard lock(state->mutex);
+    std::unique_lock lock(state->mutex, std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(50))) budget.check();
+    budget.check();
     if (!state->cached_ready) return std::nullopt;
     return state->cached;
 }

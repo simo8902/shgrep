@@ -52,7 +52,12 @@ def main():
 
         try:
             assert call("initialize", {"protocolVersion": "2025-06-18"})["serverInfo"]["name"] == "shgrep"
-            assert len(call("tools/list", request_id=2)["tools"]) == 11
+            # Assert the required tools rather than a fixed count: the list grows as tools are added, and a literal 11
+            # turned a new tool into a smoke failure that named no cause (#62).
+            listed = {entry["name"] for entry in call("tools/list", request_id=2)["tools"]}
+            required = {"search", "search_bytes", "find_files", "read_file", "list_dir", "file_info", "edit_file",
+                        "write_file", "delete_file", "move_file", "create_directory", "lsp", "repl"}
+            assert required <= listed, sorted(required - listed)
             result = tool("search", {"patterns": ["needle", "other"], "line_numbers": True}, 3)
             assert {(item["pattern_id"], item["byte_start"]) for item in result["results"] if item["path"].endswith("source.txt")} == {(0, 6), (1, 13)}
             # blob.bin is recognized as binary from its first block and skipped, not scanned.

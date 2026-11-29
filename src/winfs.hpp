@@ -1,4 +1,7 @@
 #pragma once
+#if defined(__linux__)
+#include "filesystem_linux.hpp"
+#else
 // Windows filesystem primitives shared by the search walker and the file tools.
 
 #include <windows.h>
@@ -16,6 +19,12 @@
 #include <vector>
 
 namespace shgrep {
+using OpenStatus = NTSTATUS;
+inline constexpr wchar_t native_separator = L'\\';
+inline constexpr uint32_t directory_attribute = FILE_ATTRIBUTE_DIRECTORY;
+inline constexpr uint32_t link_attribute = FILE_ATTRIBUTE_REPARSE_POINT;
+inline constexpr uint32_t hidden_attribute = FILE_ATTRIBUTE_HIDDEN;
+inline std::wstring path_text(const std::filesystem::path& path) { return path.wstring(); }
 struct Handle {
     HANDLE h = INVALID_HANDLE_VALUE;
     explicit Handle(HANDLE value = INVALID_HANDLE_VALUE) : h(value) {}
@@ -124,6 +133,7 @@ struct DirEntry {
     DWORD attributes = 0;
     uint64_t size = 0;
     uint64_t write_time = 0;  // FILETIME of the last write
+    uint64_t change_time = 0; // FILETIME of the last filesystem change
 };
 
 // PERF: one handle per directory and 64 KiB batches of FILE_FULL_DIR_INFO supply names and attributes
@@ -145,7 +155,8 @@ inline bool list_directory(HANDLE directory, std::vector<uint64_t>& buffer, std:
             std::wstring_view name(info->FileName, info->FileNameLength / sizeof(wchar_t));
             if (name != L"." && name != L"..")
                 entries.push_back({std::wstring(name), info->FileAttributes, static_cast<uint64_t>(info->EndOfFile.QuadPart),
-                                   static_cast<uint64_t>(info->LastWriteTime.QuadPart)});
+                                   static_cast<uint64_t>(info->LastWriteTime.QuadPart),
+                                   static_cast<uint64_t>(info->ChangeTime.QuadPart)});
             if (info->NextEntryOffset == 0) break;
             cursor += info->NextEntryOffset;
         }
@@ -356,3 +367,4 @@ inline bool touch_sync_cookie(const Handle& directory, const std::wstring& name)
     return create_metadata_file(directory.h, name, FILE_GENERIC_WRITE, true, cookie);
 }
 }
+#endif

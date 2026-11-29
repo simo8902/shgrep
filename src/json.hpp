@@ -45,5 +45,6 @@ struct Json {
 // Response-local, self-describing JSON codec. Small results remain ordinary JSON.
 // unpack_json accepts either form and rejects malformed shgrep-rowpack envelopes.
 Json pack_json(const Json& value, const std::function<void()>& check = {});
+std::string pack_json_text(const Json& value, size_t min_savings, const std::function<void()>& check = {});
 Json unpack_json(const Json& value);
 }

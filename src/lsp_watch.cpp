@@ -1,3 +1,4 @@
+#if defined(_WIN32)
 #include "lsp_watch.hpp"
 #include "winfs.hpp"
 #include <windows.h>
@@ -159,3 +160,4 @@ void DirectoryWatch::take(std::vector<fs::path>& changed, bool& reload) {
     state_->pending.clear();
 }
 }
+#endif

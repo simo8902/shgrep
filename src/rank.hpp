@@ -35,6 +35,9 @@ struct RerankFailure {
 // Most matches a ranked search collects before ranking (SHGREP_RANK_SCAN_LIMIT, default 50000, 0 = no limit), so one
 // loose pattern in a very large tree cannot make ranking hold millions of hits. UINT32_MAX when unlimited.
 uint32_t rank_scan_limit();
+// Related identifier spellings for a plain compound name or regex alternatives of that same name. A single word of at
+// least 4 letters returns itself (in lower case), for a case-insensitive search inside longer names.
+std::string related_identifier_pattern(std::string_view pattern, bool literal);
 
 // Request-local ranking of findings against the task's intent. No state survives the request.
 // CONTRACT: field-weighted BM25 (k1 1.2, b 0.75) over the symbol name (weight 2) and path + code, identifiers
@@ -58,6 +61,14 @@ public:
     // Overrides SHGREP_RANK_PER_FILE for this request; 1 makes every returned candidate a different file (files and
     // count output rank whole files by their best hunk).
     void set_per_file(uint32_t cap) { per_file_ = cap; }
+    void limit_per_file(uint32_t cap) { if (!per_file_ || cap < per_file_) per_file_ = cap; }
+    // Returns up to limit candidates when that is more than SHGREP_RANK_RETURN; 0 (all) stays all. A caller that asks
+    // for more results than the default gets them in this call instead of another search (TurnCost, arXiv 2610.15093:
+    // turns, not reply size, drive an agent's cost).
+    void raise_return_limit(uint32_t limit) { if (return_limit_ && limit > return_limit_) return_limit_ = limit; }
+    // Redundancy-aware selection (AdaGReS, arXiv 2512.25052): at most two candidates per folder, then the remaining
+    // slots fill in rank order. Off by default, so plain searches keep their exact order.
+    void set_folder_diversity(bool on) { folder_diversity_ = on; }
     // GPU build (#87): meaning scores per candidate (higher is closer, any scale). With one set, rank() orders by
     // weight x dense + (1 - weight) x BM25, each scaled to [0, 1] over the candidates. A throw from the scorer fails
     // the ranking: there is no BM25-only fallback.
@@ -74,6 +85,9 @@ private:
     uint32_t return_limit_ = 10, per_file_ = 3;
     uint32_t rerank_port_ = 0, rerank_pool_ = 24, rerank_budget_ms_ = 3000, rerank_retry_ms_ = 60000;
     bool rerank_port_set_ = false;  // SHGREP_RERANK_PORT is present in the environment (for the "off" note)
+    bool folder_diversity_ = false;
+    // No candidate scored above zero for the intent (and no meaning scorer): the order is scan order (#120).
+    bool unscored_ = false;
     uint64_t candidates_ = 0, returned_ = 0, reranked_ = 0, rerank_ms_ = 0;
     std::string mode_ = "keyword", rerank_error_;
     DenseScorer dense_;

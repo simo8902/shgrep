@@ -3,7 +3,15 @@
 #include "repl.hpp"
 #include "search.hpp"
 
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include "native_unicode.hpp"
+#include <cerrno>
+#include <cstdlib>
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +30,7 @@
 namespace shgrep {
 namespace {
 std::atomic_bool cli_cancelled = false;
+#if defined(_WIN32)
 BOOL WINAPI on_console_signal(DWORD signal) {
     if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT) {
         cli_cancelled.store(true);
@@ -29,17 +38,65 @@ BOOL WINAPI on_console_signal(DWORD signal) {
     }
     return FALSE;
 }
+#else
+// A Ctrl+C or a termination request stops the running search and returns its partial output.
+void on_console_signal(int signal) {
+    if (signal == SIGINT || signal == SIGTERM) cli_cancelled.store(true);
+}
+#endif
 struct SignalHandler {
+#if defined(_WIN32)
     SignalHandler() { SetConsoleCtrlHandler(on_console_signal, TRUE); }
     ~SignalHandler() { SetConsoleCtrlHandler(on_console_signal, FALSE); }
+#else
+    static_assert(std::atomic_bool::is_always_lock_free);
+    struct sigaction previous_interrupt{}, previous_terminate{};
+    SignalHandler() {
+        struct sigaction action{};
+        action.sa_handler = on_console_signal;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGINT, &action, &previous_interrupt) != 0)
+            throw std::system_error(errno, std::generic_category(), "cannot install SIGINT handler");
+        if (sigaction(SIGTERM, &action, &previous_terminate) != 0) {
+            const int code = errno;
+            sigaction(SIGINT, &previous_interrupt, nullptr);
+            throw std::system_error(code, std::generic_category(), "cannot install SIGTERM handler");
+        }
+    }
+    ~SignalHandler() {
+        sigaction(SIGTERM, &previous_terminate, nullptr);
+        sigaction(SIGINT, &previous_interrupt, nullptr);
+    }
+#endif
 };
 std::string utf8(const std::wstring& value) {
+#if defined(_WIN32)
     if (value.empty()) return {};
     int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
     if (!count) throw std::runtime_error("invalid command-line Unicode");
     std::string out(count, '\0');
     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), out.data(), count, nullptr, nullptr);
     return out;
+#else
+    return unicode::utf8(value);
+#endif
+}
+
+// A path as displayed text, with '/' separators on both platforms.
+std::string path_display(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    return utf8(path.generic_wstring());
+#else
+    return path.generic_string();
+#endif
+}
+// A command-line path as a native path; Linux arguments arrive as UTF-8 bytes.
+std::filesystem::path root_path(const std::wstring& value) {
+#if defined(_WIN32)
+    return std::filesystem::path(value);
+#else
+    return std::filesystem::path(utf8(value));
+#endif
 }
 void print(const std::string& value) { std::fwrite(value.data(), 1, value.size(), stdout); }
 std::string usage_text() {
@@ -51,8 +108,13 @@ std::string usage_text() {
           "  shgrep search_bytes --pattern HEX [--pattern HEX...] [options]\n"
           "  shgrep find_files NAME [options]  Exact filename; wildcard NAME is a glob\n"
           "  shgrep find_files [--exact-name NAME | --substring TEXT | --glob GLOB] [options]\n"
+          "  shgrep investigate -q QUESTION    One ranked search and its best hunks as one evidence pack;\n"
+          "                                    --view PATH:LINE reads a window, --callers SYMBOL lists call sites,\n"
+          "                                    --expand PATH widens one file's hunks\n"
           "  shgrep index [--root DIR]...       Build the optional snapshot index (see --index)\n"
           "  shgrep [--root DIR]... [--no-live-index]   Start the MCP STDIO server (live index on by default)\n"
+          "  --code-work-only        Linux MCP: keep semantic REPL; block worker program launches and build checks\n"
+          "                          SHGREP_EDIT_DIAGNOSTICS_OPT_IN=1 makes post-edit diagnostics explicit\n"
           "  shgrep --license         Print bundled dependency licenses\n"
           "\n"
           "Output (search): path:line:text lines, like rg/ug/tgrep\n"
@@ -107,6 +169,7 @@ std::string usage_text() {
           "  shgrep search \"TODO|FIXME\" -t txt -C 2\n"
           "  shgrep search -F \"operator<<\" --root C:\\work -l\n"
           "  shgrep search_bytes --root C:\\work --pattern 4d5a --include *.exe\n"
+          "  shgrep investigate -q \"rebuild the swapchain when the window size changes\" --root C:\\work\n"
           "  shgrep find_files --root C:\\work --glob *.sln\n");
 }
 void append(Json::Object& args, const std::string& key, const std::string& value) {
@@ -147,7 +210,7 @@ void print_no_match(const std::string& name, const Json::Object& args, const Sea
     }
     print("Searched roots:\n");
     for (const auto& root : context.allowed_roots)
-        print("  " + utf8(std::filesystem::absolute(root).lexically_normal().wstring()) + "\n");
+        print("  " + path_display(std::filesystem::absolute(root).lexically_normal()) + "\n");
     if (name != "find_files")
         print("Scanned " + grouped(static_cast<uint64_t>(summary.at("files_scanned").integer())) +
               " files in " + std::to_string(summary.at("elapsed_ms").integer()) + " ms.\n");
@@ -254,24 +317,42 @@ void print_result(const std::string& name, const Json& result, const Json& reque
 namespace {
 // True when stdout is a console that takes ANSI sequences (enabling them if needed) and NO_COLOR is unset.
 bool terminal_colors() {
+#if defined(_WIN32)
     if (GetEnvironmentVariableW(L"NO_COLOR", nullptr, 0) > 0) return false;
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode = 0;
     if (out == INVALID_HANDLE_VALUE || !GetConsoleMode(out, &mode)) return false;
     return (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) || SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+#else
+    // ANSI sequences need a terminal; NO_COLOR asks for none.
+    const char* no_color = std::getenv("NO_COLOR");
+    if (no_color && *no_color) return false;
+    return ::isatty(STDOUT_FILENO) != 0;
+#endif
 }
 
-// The saved color default (`shgrep --color WHEN` alone): %LOCALAPPDATA%\shgrep\color.
+// The saved color default (`shgrep --color WHEN` alone): %LOCALAPPDATA%\shgrep\color, or
+// $XDG_CONFIG_HOME/shgrep/color (else $HOME/.config/shgrep/color) on Linux.
 std::wstring color_setting_path() {
+#if defined(_WIN32)
     wchar_t base[MAX_PATH] = {};
     const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) return {};
     return std::wstring(base) + L"\\shgrep\\color";
+#else
+    std::filesystem::path folder;
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) folder = std::filesystem::path(xdg) / "shgrep";
+    else if (const char* home = std::getenv("HOME"); home && *home) folder = std::filesystem::path(home) / ".config" / "shgrep";
+    if (folder.empty()) return {};
+    return unicode::wide((folder / "color").native());
+#endif
 }
 
 std::wstring load_color_setting() {
     const std::wstring path = color_setting_path();
     if (path.empty()) return L"auto";
+    std::string value;
+#if defined(_WIN32)
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                               nullptr);
     if (file == INVALID_HANDLE_VALUE) return L"auto";
@@ -279,7 +360,14 @@ std::wstring load_color_setting() {
     DWORD got = 0;
     ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
     CloseHandle(file);
-    const std::string value(text, got);
+    value.assign(text, got);
+#else
+    std::ifstream input(root_path(path), std::ios::binary);
+    if (!input) return L"auto";
+    char text[16] = {};
+    input.read(text, sizeof(text) - 1);
+    value.assign(text, static_cast<size_t>(input.gcount()));
+#endif
     if (value.rfind("always", 0) == 0) return L"always";
     if (value.rfind("never", 0) == 0) return L"never";
     return L"auto";
@@ -287,15 +375,31 @@ std::wstring load_color_setting() {
 
 void save_color_setting(const std::wstring& mode) {
     const std::wstring path = color_setting_path();
-    if (path.empty()) throw std::runtime_error("LOCALAPPDATA is not set");
+    if (path.empty()) throw std::runtime_error(
+#if defined(_WIN32)
+        "LOCALAPPDATA is not set"
+#else
+        "XDG_CONFIG_HOME and HOME are not set"
+#endif
+    );
+    const std::string value = mode == L"always" ? "always\n" : mode == L"never" ? "never\n" : "auto\n";
+#if defined(_WIN32)
     CreateDirectoryW(path.substr(0, path.rfind(L'\\')).c_str(), nullptr);
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot save the color setting");
-    const std::string value = mode == L"always" ? "always\n" : mode == L"never" ? "never\n" : "auto\n";
     DWORD put = 0;
     const bool ok = WriteFile(file, value.data(), static_cast<DWORD>(value.size()), &put, nullptr) && put == value.size();
     CloseHandle(file);
     if (!ok) throw std::runtime_error("cannot save the color setting");
+#else
+    const std::filesystem::path file = root_path(path);
+    std::error_code made;
+    std::filesystem::create_directories(file.parent_path(), made);
+    std::ofstream output(file, std::ios::binary | std::ios::trunc);
+    output.write(value.data(), static_cast<std::streamsize>(value.size()));
+    output.flush();
+    if (!output) throw std::runtime_error("cannot save the color setting");
+#endif
 }
 
 // CONTRACT: one color setting governs every command: the saved default or a run's --color.
@@ -316,7 +420,7 @@ std::string paint_notes(const std::string& text) {
         size_t end = text.find('\n', pos);
         end = end == std::string::npos ? text.size() : end + 1;
         if (text[pos] == '[' || starts_with(text, pos, "No matches") || starts_with(text, pos, "No files matched") ||
-            starts_with(text, pos, "Selection: ") || starts_with(text, pos, "Skipped ") ||
+            starts_with(text, pos, "Selection: ") || starts_with(text, pos, "Skipped ") || starts_with(text, pos, "Hidden ") ||
             starts_with(text, pos, "Indexed ") || starts_with(text, pos, "Index: ")) {
             const size_t body = end > pos && text[end - 1] == '\n' ? end - 1 : end;
             out += "\x1b[38;2;255;215;135m";  // light yellow #FFD787
@@ -363,21 +467,26 @@ std::string paint_usage(const std::string& text) {
 //   them), so printing them needs neither shgrep-compiler.dll nor shgrep.dat.
 void print_runtime_licenses() {
     namespace fs = std::filesystem;
+#if defined(_WIN32)
+    constexpr const char* binary_name = "shgrep.exe";
+#else
+    constexpr const char* binary_name = "shgrep";
+#endif
     const fs::path folder = executable_directory() / L"licenses";
     std::error_code error;
     if (!fs::is_directory(folder, error))
-        throw std::runtime_error("no licenses folder beside shgrep.exe: " + utf8(folder.wstring()));
+        throw std::runtime_error(std::string("no licenses folder beside ") + binary_name + ": " + path_display(folder));
     std::vector<fs::path> files;
     for (fs::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
         if (it->is_regular_file(error)) files.push_back(it->path());
-    if (error) throw std::system_error(error, "cannot list " + utf8(folder.wstring()));
+    if (error) throw std::system_error(error, "cannot list " + path_display(folder));
     std::sort(files.begin(), files.end());
     bool first = true;
     for (const auto& file : files) {
         std::ifstream input(file, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-        if (!input && !input.eof()) throw std::runtime_error("cannot read " + utf8(file.wstring()));
-        print(std::string(first ? "" : "\n") + "== licenses/" + utf8(file.lexically_relative(folder).generic_wstring()) + " ==\n");
+        if (!input && !input.eof()) throw std::runtime_error("cannot read " + path_display(file));
+        print(std::string(first ? "" : "\n") + "== licenses/" + path_display(file.lexically_relative(folder)) + " ==\n");
         print(text);
         first = false;
     }
@@ -389,17 +498,36 @@ void print_usage() {
 }
 }
 
-int run_cli(int argc, wchar_t** argv) {
+#if defined(_WIN32)
+using CliArgument = wchar_t**;
+#else
+using CliArgument = char**;
+#endif
+
+int run_cli(int argc, CliArgument argv) {
+#if defined(_WIN32)
     SetConsoleOutputCP(CP_UTF8);
+#endif
     try {
         if (argc == 1) { print_usage(); return 0; }
-        std::wstring command = argv[1];
+#if defined(_WIN32)
+        const auto argument = [argv](int index) -> std::wstring { return argv[index]; };
+#else
+        // Linux hands over UTF-8 bytes; the CLI compares and prints wide text, so convert once at the boundary.
+        std::vector<std::wstring> wide_arguments;
+        wide_arguments.reserve(static_cast<size_t>(argc));
+        for (int index = 0; index < argc; ++index) wide_arguments.emplace_back(unicode::wide(argv[index]));
+        const auto argument = [&wide_arguments](int index) -> const std::wstring& {
+            return wide_arguments[static_cast<size_t>(index)];
+        };
+#endif
+        std::wstring command = argument(1);
         if (command == L"--help" || command == L"-h" || command == L"help") { print_usage(); return 0; }
         if (command == L"--version") { print("shgrep 0.1.0 (Intel Hyperscan 5.4.2)\n"); return 0; }
         if (command == L"--license") { print_runtime_licenses(); return 0; }
         // `shgrep --color WHEN` alone saves WHEN as the default; --color with a search overrides it for that run.
         if (argc == 3 && command == L"--color") {
-            const std::wstring mode = argv[2];
+            const std::wstring mode = argument(2);
             if (mode != L"auto" && mode != L"always" && mode != L"never")
                 throw std::runtime_error("--color must be auto, always, or never");
             save_color_setting(mode);
@@ -409,6 +537,7 @@ int run_cli(int argc, wchar_t** argv) {
         std::string name;
         int first_option = 2;
         if (command == L"search") name = "search";
+        else if (command == L"investigate") name = "investigate";
         else if (command == L"search_bytes" || command == L"search-bytes") name = "search_bytes";
         else if (command == L"find_files" || command == L"find-files") name = "find_files";
         else if (command == L"index") name = "index";
@@ -422,7 +551,15 @@ int run_cli(int argc, wchar_t** argv) {
         bool json = false, whole_drive = false;
         std::wstring color_mode = load_color_setting();
         for (int i = first_option; i < argc; ++i) {
-            const std::wstring option = argv[i];
+            const std::wstring option = argument(i);
+            if (option == L"--code-work-only") {
+#if defined(__linux__)
+                context.code_work_only = true;
+#else
+                throw std::runtime_error("--code-work-only execution restrictions require Linux");
+#endif
+                continue;
+            }
             if (option == L"--json") { json = true; continue; }
             // Per-worker phase timing; it is part of the JSON result, so it implies --json.
             if (option == L"--profile") { args["profile"] = true; json = true; continue; }
@@ -462,8 +599,8 @@ int run_cli(int argc, wchar_t** argv) {
                 continue;
             }
             if (i + 1 >= argc) throw std::runtime_error("missing value for " + utf8(option));
-            std::wstring value = argv[++i];
-            if (option == L"--root") context.allowed_roots.emplace_back(value);
+            std::wstring value = argument(++i);
+            if (option == L"--root") context.allowed_roots.push_back(root_path(value));
             else if (option == L"--pattern" || option == L"-e") append(args, "patterns", utf8(value));
             else if (option == L"--include" || option == L"-g") append(args, "include", utf8(value));
             else if (option == L"--type" || option == L"-t") append(args, "types", utf8(value));
@@ -471,6 +608,10 @@ int run_cli(int argc, wchar_t** argv) {
             else if (option == L"--exclude") append(args, "exclude", utf8(value));
             else if (option == L"--extension") append(args, "extensions", utf8(value));
             else if (option == L"--path-filter") args["path_filter"] = utf8(value);
+            else if (option == L"--question" || option == L"-q") args["question"] = utf8(value);
+            else if (option == L"--view") args["view"] = utf8(value);
+            else if (option == L"--callers") args["callers"] = utf8(value);
+            else if (option == L"--expand") args["expand"] = utf8(value);
             else if (option == L"--exact-name") args["exact_name"] = utf8(value);
             else if (option == L"--substring") args["substring"] = utf8(value);
             else if (option == L"--glob") args["glob"] = utf8(value);
@@ -512,17 +653,30 @@ int run_cli(int argc, wchar_t** argv) {
         cli_cancelled.store(false);
         SignalHandler handler;
         auto cancelled = std::shared_ptr<std::atomic_bool>(&cli_cancelled, [](std::atomic_bool*) {});
+        // --output json is the documented spelling of --json: it printed rows that no JSON reader accepts
+        //   (src-audit finding 72).
+        if (const auto output = args.find("output");
+            output != args.end() && std::holds_alternative<std::string>(output->second.value) &&
+            output->second.string() == "json")
+            json = true;
         if (json) args["output"] = "json";
         // Like rg: colors when printing to a console (auto), on request (always), never into JSON.
         const bool color = !json && colors_for(color_mode);
         if (color) args["color"] = true;
-        if (name == "search") args["operation"] = "text";
+        if (name == "search") {
+            args["operation"] = "text";
+            args["exhaustive"] = true;  // CLI grep returns matches in scan order.
+        }
         Json request(std::move(args));
         Json result = run_backend_tool(name, request, context, cancelled);
         if (json) print(result.dump() + "\n");
         else if (const Json* text = result.get("text")) print(color ? paint_notes(text->string()) : text->string());
         else print_result(name, result, request, context);
-        const std::string& status = result.object().at("summary").object().at("status").string();
+        // A tool that returns text only (investigate, read_file, edit_file) has no summary; its exit code is 0 unless
+        // the call threw. Tools that do report one keep the cancelled/timeout codes.
+        const Json* summary = result.get("summary");
+        if (summary == nullptr) return 0;
+        const std::string& status = summary->object().at("status").string();
         return status == "cancelled" || status == "timeout" ? 3 : 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "shgrep: %s\n", error.what());

@@ -1,5 +1,12 @@
 #include "repl_compiler_api.hpp"
+#if defined(_WIN32)
 #include <windows.h>
+#define SHGREP_COMPILER_EXPORT __declspec(dllexport)
+#define SHGREP_COMPILER_CALL __cdecl
+#else
+#define SHGREP_COMPILER_EXPORT __attribute__((visibility("default")))
+#define SHGREP_COMPILER_CALL
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -13,7 +20,7 @@
 
 // Dependency notices are plain files in licenses\ beside shgrep.exe; shgrep --license prints them without this DLL.
 
-extern "C" __declspec(dllexport) int __cdecl shgrep_compiler_entry_v1(
+extern "C" SHGREP_COMPILER_EXPORT int SHGREP_COMPILER_CALL shgrep_compiler_entry_v1(
     uint32_t abi, uint32_t operation, char* error, size_t capacity) noexcept {
     if (error && capacity) error[0] = '\0';
     const auto failure = [&](const char* message) noexcept {

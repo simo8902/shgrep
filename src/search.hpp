@@ -13,6 +13,9 @@
 #include <vector>
 
 namespace shgrep {
+struct RegexCompileFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 // Read history for snapshot-guarded writes: path -> sha256 of the bytes last read in this session.
 // SAFETY: bounded by least-recently-used expiry. An expired path has no record, so its next write fails until the
 //   file is read again (or expected_sha256 is supplied); expiry never turns a guarded write into an unguarded one.
@@ -67,30 +70,55 @@ private:
 
 // MCP text results over this many bytes are saved under .shgrep-output with a preview (offload_output), and
 // read_file pages stop below it (SearchContext::text_page_bytes). arXiv 2603.05344 uses the same 8,000.
-inline constexpr size_t offload_text_bytes = 8000;
+inline constexpr size_t offload_text_bytes = 32000;
+inline constexpr size_t direct_window_bytes = 16 * 1024;
+
+struct ReadEvidence {
+    std::string path, revision;
+    // The delivered_reads key of the read's view (observed::read_view): the path, plus a mark for numbered lines.
+    std::string view;
+    int64_t first_line = 0;
+    size_t begin = 0;
+    std::vector<size_t> line_ends;
+};
 
 struct SearchContext {
     std::vector<std::filesystem::path> allowed_roots;
     // --read-only: the write tools (edit_file, write_file, move_file, create_directory) are neither listed nor run, and
     // the live index, which writes index files and sync cookies into the workspace, stays off.
     bool read_only = false;
+    // SHGREP_TOOLSET=compact (read once at startup, before the first tools/list): tools/list shows search, read_file,
+    // edit_file, lsp, files (one tool for the listing, metadata and write operations, chosen by op) and repl, the
+    // server instructions are one line per tool, and a ranked search names each hunk's enclosing block and shows the
+    // best small blocks whole. Every flat tool name stays callable; only the listing and those answers change.
+    bool compact_toolset = false;
+    bool repl_only = false;  // MCP exposes only repl.
+    bool code_mode = false;  // The repl tool requires a compiled C++ cell.
     // MCP server (on unless --no-live-index or --read-only): the workspace (the first root) has a watched index, and
     // searches there use it unless they pass index: false; other roots are walked. False for the one-shot CLI,
     // which checks a snapshot against the tree instead.
     bool live_index = false;
     // Native backend intent policy (the lsp tool's search). The plain MCP search tool and REPL text search ask for
-    // intent or exhaustive=true only when the search can reach code files (gate_plain_text_search).
+    // intent or exhaustive=true over code files unless the host sets SHGREP_REQUIRE_INTENT=0 (gate_plain_text_search).
     // Supplying intent still enables ranking through the native backend.
-    bool require_intent = false;
+    bool require_intent = true;
+    // Ranked text search uses BM25 alone, without the GPU build's meaning scores: the keyword fallback of a meaning
+    // search whose model or index is not ready.
+    bool keyword_only = false;
     // Shared by direct tools and the default REPL; named REPL sessions use their own state.
     std::shared_ptr<ReadSnapshots> read_snapshots = std::make_shared<ReadSnapshots>();
     bool record_user_reads = false;
+    std::vector<ReadEvidence>* read_evidence = nullptr;
     // Set per MCP read_file call while offloading is on: a text page ends at the last whole line that keeps the
     // response under this many bytes, with a continue offset, so the file is paged instead of copied to
     // .shgrep-output. 0 (REPL, CLI, offload_output=false): the requested lines are returned whole.
     size_t text_page_bytes = 0;
+    // Explicit windows and file batches belong to the direct MCP tools.
+    bool direct_file_tools = false;
     // Process-local REPL values belong to this server context and are never used as search caches.
     std::shared_ptr<ReplState> repl_state = make_repl_state();
+    // Opt-in: keep semantic batching/edits, prohibit external checks and worker exec.
+    bool code_work_only = false;
 };
 
 // A large text-search result kept in a temporary file instead of memory. The MCP server writes it to the client in
@@ -100,6 +128,8 @@ public:
     using Reader = std::move_only_function<void(uint64_t offset, uint64_t length, std::string& bytes)>;
     explicit TextStream(Reader reader) : read_(std::move(reader)) {}
     void add_text(std::string text);
+    // Before the first next(): a short note that leads the text.
+    void prepend_text(std::string text);
     void add_spilled(uint64_t offset, uint64_t length);
     // Next piece (about 1 MiB) of the whole text. No UTF-8 sequence is split between pieces, so escaping the pieces
     // one by one equals escaping the whole text. False at the end.
@@ -130,9 +160,10 @@ int64_t default_request_timeout_ms(const std::string& name, const Json& argument
 Json run_tool(const std::string& name, const Json& arguments,
               const SearchContext& context, const std::shared_ptr<std::atomic_bool>& cancelled,
               std::shared_ptr<TextStream>* stream = nullptr, uint64_t text_limit = 0);
-// Plain search tool and REPL text search: the intent rule for searches that can reach code files (CONTRACT at its
-// definition). Returns the arguments without exhaustive, or throws std::runtime_error naming intent/exhaustive.
-Json gate_plain_text_search(Json arguments, const SearchContext& context);
+// Plain search tool and REPL text search: code lookups require intent by default. Returns the arguments
+// without exhaustive; a non-null note receives a one-line note when exhaustive=true made it drop intent. Throws a
+// UsageError naming intent/exhaustive when the policy applies.
+Json gate_plain_text_search(Json arguments, const SearchContext& context, std::string* note = nullptr);
 // Internal facade dispatch: retains semantic operations, workspace locking and native validation.
 Json run_backend_tool(const std::string& name, const Json& arguments,
                       const SearchContext& context, const std::shared_ptr<std::atomic_bool>& cancelled,

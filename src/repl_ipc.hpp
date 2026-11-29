@@ -1,4 +1,7 @@
 #pragma once
+#if defined(__linux__)
+#include "repl_ipc_posix.hpp"
+#else
 #include "json.hpp"
 #include <windows.h>
 #include <algorithm>
@@ -78,3 +81,4 @@ inline Handle duplicate(HANDLE source) {
     return Handle(copy);
 }
 } // namespace shgrep::repl_ipc
+#endif

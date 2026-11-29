@@ -26,7 +26,8 @@ namespace shgrep {
 enum class LanguageKind { programming, markup, data, prose };
 enum class FileRole { source, data, generated, vendored };
 
-// Layer 3 file-system answers about a folder below the configured root ('/' separators, lower case; "" is the root).
+// Layer 3 file-system answers about a folder below the configured root ('/' separators; "" is the root).
+// The folder is passed as the file system spells it; the file name is matched without regard to case.
 // Callers memoize them; a probe that cannot tell answers false.
 struct FolderProbe {
     std::function<bool(std::string_view folder, std::string_view file)> has_file;     // a file of exactly this name
@@ -35,11 +36,12 @@ struct FolderProbe {
 
 // extension: lower case with its dot (".xml"); CMakeLists.txt arrives as ".cmake".
 LanguageKind language_kind(std::string_view extension);
-// relative: the path below its configured root, '/' separators, lower case. Data comes from the extension, the rest
+// relative: the path below its configured root, '/' separators. Windows callers pass it lower case; on Linux it may
+//   keep the file system's own case, and the name rules fold each component. Data comes from the extension, the rest
 // from folder and file names and, with a probe, from build evidence.
 FileRole path_role(std::string_view relative, std::string_view extension, const FolderProbe* probe);
-// head: the first bytes of a file (up to profile_head_bytes). Generated when it carries a generator marker or reads
-// as minified text; source otherwise.
+// head: the first bytes of a file (up to profile_head_bytes). Generated when a comment line carries a generator marker
+// or it reads as minified text; source otherwise.
 FileRole content_role(std::string_view head);
 inline constexpr size_t profile_head_bytes = 4096;
 std::string_view role_name(FileRole role);

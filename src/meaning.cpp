@@ -1,4 +1,5 @@
 #include "meaning.hpp"
+#include "ignore.hpp"
 
 #include "files.hpp"
 #include "lsp.hpp"
@@ -28,7 +29,46 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-constexpr size_t max_chunk_chars = 1200;  // bench/symbol_eval.py MAXCH
+// Chunk size in characters: 1200 by default (bench/symbol_eval.py MAXCH). SHGREP_MEANING_CHUNK_CHARS (400-4000)
+// tries others: cAST (arXiv 2506.15655) measured its best retrieval at 2000-2500 characters. The size is part of the
+// index profile, so changing it rebuilds the index instead of mixing chunk sizes.
+size_t max_chunk_chars() {
+    static const size_t chars = [] {
+#if defined(__linux__)
+        const char* value = std::getenv("SHGREP_MEANING_CHUNK_CHARS");
+        if (!value || !*value) return size_t{1200};
+        char* end = nullptr;
+        const long parsed = std::strlen(value) < 16 ? std::strtol(value, &end, 10) : -1;
+#else
+        wchar_t value[16] = {};
+        const DWORD size = GetEnvironmentVariableW(L"SHGREP_MEANING_CHUNK_CHARS", value, 16);
+        if (!size) return size_t{1200};
+        wchar_t* end = nullptr;
+        const long parsed = size < 16 ? std::wcstol(value, &end, 10) : -1;
+#endif
+        if (!end || *end || end == value || parsed < 400 || parsed > 4000) return size_t{1200};
+        return static_cast<size_t>(parsed);
+    }();
+    return chars;
+}
+// Fusion of the dense and BM25 rankings. weighted (default): SHGREP_MEANING_WEIGHT x min-max dense + the rest x
+// min-max BM25. rrf: reciprocal rank fusion, 1/(60 + dense rank) + 1/(60 + BM25 rank) (Cormack et al., SIGIR 2009),
+// which needs no score calibration (research 05). SHGREP_MEANING_FUSION picks; any other value is weighted.
+bool rrf_fusion() {
+    static const bool rrf = [] {
+#if defined(__linux__)
+        const char* value = std::getenv("SHGREP_MEANING_FUSION");
+        return value && std::strlen(value) == 3 && (value[0] == 'r' || value[0] == 'R') &&
+               (value[1] == 'r' || value[1] == 'R') && (value[2] == 'f' || value[2] == 'F');
+#else
+        wchar_t value[8] = {};
+        const DWORD size = GetEnvironmentVariableW(L"SHGREP_MEANING_FUSION", value, 8);
+        return size == 3 && (value[0] == L'r' || value[0] == L'R') && (value[1] == L'r' || value[1] == L'R') &&
+               (value[2] == L'f' || value[2] == L'F');
+#endif
+    }();
+    return rrf;
+}
 constexpr uint32_t type_max_lines = 60;   // bench/symbol_eval.py CLASS_MAX_LINES
 constexpr size_t embed_group = 256;       // chunks embedded per GPU call while indexing
 
@@ -60,8 +100,10 @@ struct Index {
     // Changes below the root since the last complete refresh (listing_still_valid). Never destroyed, like the index.
     std::unique_ptr<DirectoryWatch> watch;
     std::string watch_root;                    // path_key of the watched root
+    Clock::time_point watch_retry{};
     std::vector<std::string> listing;          // shown paths of the last complete listing; empty: list again
     std::map<std::string, fs::path> pending_changed;  // path_key -> path, reported but not yet handled by a refresh
+    uint64_t ignore_revision = 0;
     bool pending_reload = true;                // changes may be missing: list and check every file again
 };
 Index& meaning_index() {
@@ -93,8 +135,8 @@ std::string progress() {
 }
 
 [[noreturn]] void meaning_failure(const std::string& cause) {
-    throw std::runtime_error("MEANING SEARCH FAILURE - tell the user: " + cause +
-                             " Text search, file tools and LSP still work.");
+    throw MeaningUnavailable("MEANING SEARCH FAILURE - tell the user: " + cause +
+                             " Text search, file tools and LSP still work.", false);
 }
 
 // Windows paths compare case-insensitively and with either slash.
@@ -114,6 +156,9 @@ fs::path workspace_root(const SearchContext& context) {
 
 // A path from tool output (relative to the workspace, or absolute) as an index key.
 fs::path absolute_of(const fs::path& root, std::string_view shown) {
+#if defined(__linux__)
+    const fs::path path = fs::u8path(shown.begin(), shown.end());
+#else
     std::wstring wide;
     if (!shown.empty()) {
         const int size = MultiByteToWideChar(CP_UTF8, 0, shown.data(), static_cast<int>(shown.size()), nullptr, 0);
@@ -121,6 +166,7 @@ fs::path absolute_of(const fs::path& root, std::string_view shown) {
         if (size > 0) MultiByteToWideChar(CP_UTF8, 0, shown.data(), static_cast<int>(shown.size()), wide.data(), size);
     }
     const fs::path path(wide);
+#endif
     return path.is_absolute() ? path : root / path;
 }
 std::string key_of(const fs::path& root, std::string_view shown) {
@@ -134,11 +180,18 @@ int64_t remaining_ms(Clock::time_point deadline) {
 
 // SHGREP_MEANING_MAX_FILES (default 5000): the most LSP files the index embeds.
 size_t max_index_files() {
+#if defined(__linux__)
+    const char* value = std::getenv("SHGREP_MEANING_MAX_FILES");
+    if (!value || !*value) return 5000;
+    char* end = nullptr;
+    const long long parsed = std::strlen(value) < 16 ? std::strtoll(value, &end, 10) : -1;
+#else
     wchar_t value[16] = {};
     const DWORD size = GetEnvironmentVariableW(L"SHGREP_MEANING_MAX_FILES", value, 16);
     if (!size) return 5000;
     wchar_t* end = nullptr;
     const long long parsed = size < 16 ? std::wcstoll(value, &end, 10) : -1;
+#endif
     if (!end || *end || end == value || parsed < 1 || parsed > 1000000)
         meaning_failure("SHGREP_MEANING_MAX_FILES must be a number from 1 to 1000000.");
     return static_cast<size_t>(parsed);
@@ -146,7 +199,7 @@ size_t max_index_files() {
 
 bool chunked_kind(std::string_view kind) {
     return kind == "function" || kind == "method" || kind == "constructor" || kind == "class" || kind == "struct" ||
-           kind == "enum";
+           kind == "enum" || kind == "operator";
 }
 
 std::string_view trimmed(std::string_view line) {
@@ -159,12 +212,11 @@ std::vector<std::string_view> split_lines(std::string_view text) {
     std::vector<std::string_view> lines;
     size_t begin = 0;
     for (;;) {
-        const size_t newline = text.find('\n', begin);
+        const size_t newline = text.find_first_of("\r\n", begin);
         std::string_view line = text.substr(begin, newline == std::string_view::npos ? std::string_view::npos : newline - begin);
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         lines.push_back(line);
         if (newline == std::string_view::npos) break;
-        begin = newline + 1;
+        begin = newline + (text[newline] == '\r' && newline + 1 < text.size() && text[newline + 1] == '\n' ? 2 : 1);
     }
     return lines;
 }
@@ -196,12 +248,12 @@ std::vector<Chunk> chunk_file(std::string_view text, const Json& outline) {
         };
         for (uint32_t line = first; line <= last; ++line) {
             std::string_view content = lines[line - 1];
-            if (!part.text.empty() && part.text.size() + content.size() + 1 > max_chunk_chars) close();
+            if (!part.text.empty() && part.text.size() + content.size() + 1 > max_chunk_chars()) close();
             if (part.text.empty()) part.first = line;
             else part.text.push_back('\n');
-            while (content.size() > max_chunk_chars) {
+            while (content.size() > max_chunk_chars()) {
                 // SourceText is UTF-8: never split a code point across embedding documents.
-                size_t count = max_chunk_chars;
+                size_t count = max_chunk_chars();
                 while (count && (static_cast<unsigned char>(content[count]) & 0xc0) == 0x80) --count;
                 part.text.append(content.substr(0, count));
                 part.last = line;
@@ -230,6 +282,17 @@ std::vector<Chunk> chunk_file(std::string_view text, const Json& outline) {
         for (uint32_t line = first; line <= last; ++line) covered[line - 1] = true;
         emit(Chunk{name->string(), kind->string(), start, end, first, first, {}, {}}, first, last);
     }
+    // Sliding-window chunks beside the symbol chunks (arXiv 2605.04763: symbol-only units are the worst retriever unit,
+    // 3.6-5.6 pp behind a sliding window, while mixed granularity is Pareto-optimal). A window catches what a symbol
+    // boundary cuts off: a call and its setup, a comment block, an initializer list.
+    constexpr uint32_t window_lines = 40, window_step = 34;
+    for (uint32_t first = 1; first <= lines.size(); first += window_step) {
+        const uint32_t last = std::min<uint32_t>(first + window_lines - 1, static_cast<uint32_t>(lines.size()));
+        emit(Chunk{"<window>:" + std::to_string(first) + "-" + std::to_string(last), "text", first, last, first, first,
+                   {}, {}},
+             first, last);
+        if (last >= lines.size()) break;
+    }
     // Headers, globals and declarations without a selected LSP symbol remain searchable.
     for (size_t first = 0; first < lines.size();) {
         if (covered[first]) { ++first; continue; }
@@ -253,7 +316,7 @@ std::string file_name(std::string_view shown) {
 // version, identity string, u64 dimensions, u64 files; per file: key, sha256, shown path, u64 chunks; per chunk:
 // name path, kind, u32 start, end, first, last, text, dimensions x f32. Strings are u64 length + bytes.
 constexpr char saved_magic[8] = {'S', 'H', 'G', 'M', 'E', 'A', 'N', '1'};
-constexpr uint32_t saved_version = 3;  // bump when the chunk rules, the embedded text or this layout change
+constexpr uint32_t saved_version = 5;  // bump when the chunk rules, the embedded text or this layout change
 
 fs::path saved_path(const fs::path& root, const std::string& profile) {
     return root / L".shgrep" / ("meaning-" + profile + ".idx");
@@ -462,11 +525,24 @@ bool can_change_listing(const fs::path& path, const fs::path& root) {
 // written below root\.shgrep; every refresh lists the workspace.
 bool listing_still_valid(Index& index, const fs::path& root, Clock::time_point deadline, bool read_only) {
     if (read_only) return false;
-    if (!index.watch || index.watch_root != path_key(root)) {
+    const uint64_t current_ignore_revision = global_ignore_revision();
+    if (index.ignore_revision != current_ignore_revision) {
+        index.ignore_revision = current_ignore_revision;
+        index.pending_reload = true;
+    }
+    const std::string key_for_root = path_key(root);
+    if (index.watch_root != key_for_root) {
+        index.watch.reset();
+        index.watch_retry = {};
+        index.watch_root = key_for_root;
+    }
+    if (index.watch && index.watch->failed()) index.watch.reset();
+    if (!index.watch) {
+        if (Clock::now() < index.watch_retry) return false;
+        index.watch_retry = Clock::now() + std::chrono::seconds(5);
         index.listing.clear();
         index.pending_changed.clear();
         index.pending_reload = true;
-        index.watch_root = path_key(root);
         // Made before the first listing, so every later change is reported. A watch that cannot be made only costs
         // the listing; the next refresh tries again.
         try {
@@ -504,10 +580,17 @@ void refresh(const SearchContext& context, Clock::time_point deadline, const std
     auto& index = meaning_index();
     auto mark = Clock::now();
     std::unique_lock<std::timed_mutex> build(index.build_mutex, std::defer_lock);
-    while (!build.try_lock_for(std::chrono::milliseconds(50))) {
+    if (!lock_workspace) {
         if (cancelled && cancelled->load()) throw std::runtime_error("meaning search cancelled");
-        if (Clock::now() >= deadline)
-            throw std::runtime_error("meaning search timed out: the symbol index is being built (" + progress() + "); retry shortly");
+        // Foreground requests must not wait behind the full background build.
+        if (!build.try_lock())
+            throw MeaningUnavailable("the meaning index is still building (" + progress() + ")", true);
+    } else {
+        while (!build.try_lock_for(std::chrono::milliseconds(50))) {
+            if (cancelled && cancelled->load()) throw std::runtime_error("meaning search cancelled");
+            if (Clock::now() >= deadline)
+                throw std::runtime_error("meaning search timed out: the symbol index is being built (" + progress() + "); retry shortly");
+        }
     }
     struct BackgroundGuard {
         std::atomic_bool& active;
@@ -590,15 +673,16 @@ void refresh(const SearchContext& context, Clock::time_point deadline, const std
     else list_workspace();
     mark = lap(slot(timings, &MeaningProfile::listing_us), mark);
 
-    // Listing prepares the effective C++ setup; fingerprint the resulting configuration afterwards.
+    // Listing prepares the effective C++ setup; fingerprint the resulting configuration and syntax extractor afterwards.
     std::string setup = gated([&] { return lsp_index_fingerprint(quiet, root, cancelled); });
-    std::string profile = source_text_digest(identity + "\n" + setup);
+    const std::string chunking = "\nchunk_chars=" + std::to_string(max_chunk_chars());
+    std::string profile = source_text_digest(identity + "\n" + setup + chunking);
     if (reuse_listing && (index.root != path_key(root) || index.profile != profile)) {
         // A configuration change can change which files are listed, and the watch never reports .shgrep\lsp.json.
         reuse_listing = false;
         list_workspace();
         setup = gated([&] { return lsp_index_fingerprint(quiet, root, cancelled); });
-        profile = source_text_digest(identity + "\n" + setup);
+        profile = source_text_digest(identity + "\n" + setup + chunking);
     }
     mark = lap(slot(timings, &MeaningProfile::fingerprint_us), mark);
     if (index.root != path_key(root) || index.profile != profile) {
@@ -709,8 +793,8 @@ void refresh(const SearchContext& context, Clock::time_point deadline, const std
         timings->files_listed = shown_paths.size();
         timings->files_changed = changed.size();
     }
-    // Pass 2: outlines of the changed files, many at once (lsp_outlines keeps one request per hardware thread in
-    // flight), then chunks and vectors.
+    // Pass 2: outlines of changed files, then chunks and vectors. C++ uses native syntax parsing;
+    // lsp_outlines batches the remaining language-server requests, one per hardware thread in flight.
     constexpr size_t outline_group = 64;
     for (size_t first = 0; first < changed.size(); first += outline_group) {
         check();
@@ -837,14 +921,45 @@ std::vector<double> scaled(const std::vector<double>& values) {
 }
 
 double meaning_weight() {
+#if defined(__linux__)
+    const char* value = std::getenv("SHGREP_MEANING_WEIGHT");
+    if (!value || !*value) return 0.9;
+    char* end = nullptr;
+    const long percent = std::strlen(value) < 16 ? std::strtol(value, &end, 10) : -1;
+#else
     wchar_t value[16] = {};
     const DWORD size = GetEnvironmentVariableW(L"SHGREP_MEANING_WEIGHT", value, 16);
     if (!size) return 0.9;
     wchar_t* end = nullptr;
     const long percent = size < 16 ? std::wcstol(value, &end, 10) : -1;
+#endif
     if (!end || *end || end == value || percent < 0 || percent > 100)
         meaning_failure("SHGREP_MEANING_WEIGHT must be a number from 0 to 100.");
     return static_cast<double>(percent) / 100.0;
+}
+
+double meaning_weight_for(const std::string& query) {
+    // An explicit setting wins: an operator who pinned the share does not want it moved per query.
+#if defined(__linux__)
+    if (const char* value = std::getenv("SHGREP_MEANING_WEIGHT"); value && *value) return meaning_weight();
+#else
+    if (GetEnvironmentVariableW(L"SHGREP_MEANING_WEIGHT", nullptr, 0) != 0) return meaning_weight();
+#endif
+    bool identifier = false;
+    bool name_like = false;
+    char previous = '\0';
+    for (const char character : query) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (character == '_' || character == ':' || character == '/' || character == '\\' || character == '"' ||
+            character == '`')
+            identifier = true;
+        // A run of two capitals is a name (VK, GPU); lower-then-upper is camelCase.
+        if (std::isupper(byte) != 0 && (std::isupper(static_cast<unsigned char>(previous)) != 0 ||
+                                        std::islower(static_cast<unsigned char>(previous)) != 0))
+            name_like = true;
+        previous = character;
+    }
+    return (identifier || name_like) ? 0.2 : meaning_weight();
 }
 
 void start_meaning_index(const SearchContext& context) {
@@ -888,8 +1003,19 @@ void stop_meaning_index() {
     if (thread.joinable()) thread.join();
 }
 
+
+bool meaning_index_ready(const SearchContext& context) {
+    if (!embedder_ready() || context.allowed_roots.empty()) return false;
+    auto& index = meaning_index();
+    if (index.background_refresh.load()) return false;
+    std::unique_lock<std::timed_mutex> held(index.mutex, std::try_to_lock);
+    return held.owns_lock() && !index.background_refresh.load() &&
+           index.root == path_key(workspace_root(context)) && !index.files.empty();
+}
+
 Json meaning_search(const Json& arguments, const SearchContext& context,
-                    const std::shared_ptr<std::atomic_bool>& cancelled) {
+                    const std::shared_ptr<std::atomic_bool>& cancelled, MeaningQuery* shared,
+                    std::vector<std::string>* paths) {
     const Json* intent_field = arguments.get("intent");
     const std::string question = intent_field ? intent_field->string() : std::string();
     if (question.find_first_not_of(" \t\r\n") == std::string::npos)
@@ -905,13 +1031,14 @@ Json meaning_search(const Json& arguments, const SearchContext& context,
     if (const Json* field = arguments.get("timeout_ms")) timeout = field->integer();
     if (timeout < 1 || timeout > 300000) throw std::runtime_error("timeout_ms must be 1-300000");
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
-    const double weight = meaning_weight();
+    const double weight = meaning_weight_for(question);
     MeaningProfile profile_data;
     const Json* profile_field = arguments.get("profile");
     MeaningProfile* profile = profile_field && profile_field->boolean() ? &profile_data : nullptr;
     const auto search_started = Clock::now();
 
-    const std::vector<float> q = question_vector(question, deadline, cancelled);
+    const std::vector<float> q = shared && !shared->vector.empty() ? shared->vector :
+        question_vector(question, deadline, cancelled);
     auto mark = lap(slot(profile, &MeaningProfile::embed_query_us), search_started);
     auto& index = meaning_index();
     const fs::path root = workspace_root(context);
@@ -935,10 +1062,22 @@ Json meaning_search(const Json& arguments, const SearchContext& context,
         }
     }
     mark = lap(slot(profile, &MeaningProfile::lock_wait_us), mark);
-    if (!partial) refresh(context, deadline, cancelled, false, held, profile);
+    if (shared && !shared->profile.empty() && !held.owns_lock() && held.try_lock()) {
+        if (index.root != path_key(root) || index.profile != shared->profile || index.background_refresh.load())
+            held.unlock();
+    }
+    if (!partial && !held.owns_lock()) refresh(context, deadline, cancelled, false, held, profile);
+    if (partial && paths) throw MeaningUnavailable("the meaning index is still building (" + progress() + ")", true);
     mark = Clock::now();  // refresh recorded its own phases
     std::string scope;
-    if (const Json* path = arguments.get("path"); path && !path->string().empty()) scope = key_of(root, path->string());
+    if (const Json* path = arguments.get("path"); path && !path->string().empty()) {
+        // "." and "src/" normalize with a trailing separator ("...\\root\\"), which no file key continues with a
+        // separator: the scope matched nothing and meaning search answered "No indexed symbols" for the whole
+        // workspace (warehouse retrieval run, 2026-11-10). The workspace root itself means no scope.
+        scope = key_of(root, path->string());
+        while (scope.size() > 3 && (scope.back() == '\\' || scope.back() == '/')) scope.pop_back();
+        if (scope == path_key(root)) scope.clear();
+    }
 
     struct Ref {
         const FileEntry* file;
@@ -946,7 +1085,6 @@ Json meaning_search(const Json& arguments, const SearchContext& context,
     };
     std::vector<Ref> refs;
     std::vector<RankCandidate> candidates;
-    std::vector<std::string> documents;  // name path + chunk text, the BM25 document
     const bool same_root = index.root == path_key(root);
     for (const auto& [key, entry] : index.files) {
         if (!same_root) break;
@@ -954,12 +1092,10 @@ Json meaning_search(const Json& arguments, const SearchContext& context,
             continue;
         for (const auto& chunk : entry.chunks) refs.push_back({&entry, &chunk});
     }
-    documents.reserve(refs.size());
-    for (const auto& ref : refs) documents.push_back(ref.chunk->text);
     candidates.reserve(refs.size());
-    for (size_t i = 0; i < refs.size(); ++i)
-        candidates.push_back({refs[i].file->shown, refs[i].chunk->first, refs[i].chunk->last, documents[i],
-                              refs[i].chunk->name_path});
+    for (const auto& ref : refs)
+        candidates.push_back({ref.file->shown, ref.chunk->first, ref.chunk->last, ref.chunk->text,
+                              ref.chunk->name_path});
     if (profile) profile->chunks = refs.size();
     mark = lap(slot(profile, &MeaningProfile::collect_us), mark);
     std::vector<double> dense(refs.size());
@@ -974,14 +1110,31 @@ Json meaning_search(const Json& arguments, const SearchContext& context,
     std::vector<size_t> order(refs.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::vector<double> score(refs.size());
-    for (size_t i = 0; i < refs.size(); ++i) score[i] = weight * d[i] + (1 - weight) * b[i];
+    const bool rrf = rrf_fusion();
+    if (rrf) {
+        // Ranks of each list (ties share the better rank's order: stable sort by score, then index).
+        const auto ranks = [&](const std::vector<double>& values) {
+            std::vector<size_t> by(values.size());
+            for (size_t i = 0; i < by.size(); ++i) by[i] = i;
+            std::stable_sort(by.begin(), by.end(), [&](size_t x, size_t y) { return values[x] > values[y]; });
+            std::vector<size_t> rank(values.size());
+            for (size_t position = 0; position < by.size(); ++position) rank[by[position]] = position + 1;
+            return rank;
+        };
+        const auto dense_rank = ranks(d), keyword_rank = ranks(b);
+        for (size_t i = 0; i < refs.size(); ++i)
+            score[i] = 1.0 / (60.0 + static_cast<double>(dense_rank[i])) + 1.0 / (60.0 + static_cast<double>(keyword_rank[i]));
+    } else {
+        for (size_t i = 0; i < refs.size(); ++i) score[i] = weight * d[i] + (1 - weight) * b[i];
+    }
     std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return score[x] > score[y]; });
     mark = lap(slot(profile, &MeaningProfile::rank_us), mark);
 
     // Adaptive-k (Taguchi et al., EMNLP 2025): a clear drop after the top results means the rest is noise.
     // Stay at the requested limit when the score distribution is flat.
     int64_t shown_limit = limit;
-    if (order.size() > 3) {
+    // RRF scores sit in a narrow band (at most 2/61), so the 0.01 gap rule below is for weighted scores only.
+    if (!rrf && order.size() > 3) {
         const size_t cap = std::min<size_t>(order.size() - 1, static_cast<size_t>(limit));
         size_t cut = 0;
         double best_gap = 0.0;
@@ -992,11 +1145,32 @@ Json meaning_search(const Json& arguments, const SearchContext& context,
         if (cut > 0 && best_gap >= 0.01) shown_limit = static_cast<int64_t>(cut);
     }
 
-    std::string text = "[meaning " + std::to_string(static_cast<int>(weight * 100 + 0.5)) + "% + bm25 " +
-                       std::to_string(100 - static_cast<int>(weight * 100 + 0.5)) + "%; index " + progress() +
-                       "; model " + embedder_state() + "]\n";
-    if (partial) text += "[partial results: the index is building; results may be incomplete or stale]\n";
-    if (shown_limit < limit)
+    if (paths) {
+        std::set<std::string_view> seen_paths;
+        for (size_t i : order) {
+            const std::string& path = refs[i].file->shown;
+            if (seen_paths.insert(path).second) paths->push_back(path);
+            if (paths->size() >= static_cast<size_t>(limit)) break;
+        }
+        return Json::Object{};
+    }
+
+    // The weights, index state and model name are said once per server session, not on every reply: they were
+    // about 40% of short meaning replies in the 2026-11 agent runs. Partial and cut notes stay on every reply.
+    // Marked shown only when a reply carries it: a call that ends in the keyword fallback has not shown it.
+    static std::atomic_bool described{false};
+    const bool first_reply = !described.load();
+    const std::string fusion = rrf ? std::string("rrf(meaning, bm25), k=60")
+        : std::to_string(static_cast<int>(weight * 100 + 0.5)) + "% + bm25 " +
+              std::to_string(100 - static_cast<int>(weight * 100 + 0.5)) + "%";
+    const Json* format = arguments.get("output");
+    const bool json_output = format && format->string() == "json";
+    std::string text = !json_output && first_reply
+        ? "[meaning " + fusion + "; chunks of " + std::to_string(max_chunk_chars()) + " chars; index " + progress() +
+              "; model " + embedder_state() + "]\n"
+        : std::string();
+    if (!json_output && partial) text += "[partial results: the index is building; results may be incomplete or stale]\n";
+    if (!json_output && shown_limit < limit)
         text += "[showing " + std::to_string(shown_limit) + " of up to " + std::to_string(limit) +
                 " results: largest score gap]\n";
     Json::Array results;
@@ -1019,63 +1193,81 @@ Json meaning_search(const Json& arguments, const SearchContext& context,
         }
         return out;
     };
+    int64_t shown = 0;
     for (size_t i : order) {
-        if (static_cast<int64_t>(results.size()) >= shown_limit) break;
+        if (shown >= shown_limit) break;
         const Ref& ref = refs[i];
         const std::string key = ref.file->shown + "\n" + ref.chunk->name_path + "\n" + std::to_string(ref.chunk->start);
         if (!seen.insert(key).second) continue;
-        char shown_score[32];
-        std::snprintf(shown_score, sizeof(shown_score), "%.3f", score[i]);
-        text += ref.file->shown + ":" + std::to_string(ref.chunk->start) + "-" + std::to_string(ref.chunk->end) + " " +
-                ref.chunk->kind + " " + ref.chunk->name_path + " (score " + shown_score + ", best part lines " +
-                std::to_string(ref.chunk->first) + "-" + std::to_string(ref.chunk->last) + ")\n";
-        Json::Object row{{"path", ref.file->shown}, {"name_path", ref.chunk->name_path},
-                         {"kind_name", ref.chunk->kind}, {"start_line", static_cast<int64_t>(ref.chunk->start)},
-                         {"end_line", static_cast<int64_t>(ref.chunk->end)},
-                         {"first_line", static_cast<int64_t>(ref.chunk->first)},
-                         {"last_line", static_cast<int64_t>(ref.chunk->last)}, {"score", score[i]}};
-        if (ref.chunk->kind == "text") {
-            row["body"] = ref.chunk->text;
-            text += ref.chunk->text + "\n";
+        const bool text_chunk = ref.chunk->kind == "text";
+        const bool top = shown++ == 0;
+        const std::string snippet = text_chunk ? std::string{} :
+            snippet_of(ref.chunk->text, top ? 10u : 4u, top ? 1200u : 400u);
+        if (json_output) {
+            results.emplace_back(Json::Object{{"path", ref.file->shown}, {"name_path", ref.chunk->name_path},
+                {"kind_name", ref.chunk->kind}, {"start_line", static_cast<int64_t>(ref.chunk->start)},
+                {"end_line", static_cast<int64_t>(ref.chunk->end)}, {"first_line", static_cast<int64_t>(ref.chunk->first)},
+                {"last_line", static_cast<int64_t>(ref.chunk->last)}, {"score", std::round(score[i] * 1000) / 1000},
+                {text_chunk ? "body" : "snippet", text_chunk ? ref.chunk->text : snippet}});
         } else {
-            // A short head lets the agent judge a hit without a second read_symbol call.
-            const bool top = results.empty();
-            const std::string snippet = snippet_of(ref.chunk->text, top ? 10u : 4u, top ? 1200u : 400u);
-            row["snippet"] = snippet;
-            std::string marked;
-            for (char c : snippet) {
-                marked += c;
-                if (c == '\n') marked += "  | ";
+            char shown_score[32];
+            std::snprintf(shown_score, sizeof(shown_score), "%.3f", score[i]);
+            text += ref.file->shown + ":" + std::to_string(ref.chunk->start) + "-" + std::to_string(ref.chunk->end) + " " +
+                    ref.chunk->kind + " " + ref.chunk->name_path + " (score " + shown_score + ", best part lines " +
+                    std::to_string(ref.chunk->first) + "-" + std::to_string(ref.chunk->last) + ")\n";
+            if (text_chunk) text += ref.chunk->text + "\n";
+            else {
+                text += "  | ";
+                for (char c : snippet) {
+                    text += c;
+                    if (c == '\n') text += "  | ";
+                }
+                if (!snippet.empty() && snippet.back() != '\n') text += '\n';
             }
-            if (!snippet.empty() && snippet.back() != '\n') marked += '\n';
-            text += "  | " + marked;
         }
-        results.push_back(std::move(row));
     }
-    if (results.empty()) text += "No indexed symbols" + std::string(scope.empty() ? "" : " under that path") + ".\n";
-    else text += "[snippets show the start of each symbol; lsp.read_symbol returns the rest; text chunks include their body; follow callers with lsp.find_referencing_symbols]\n";
+    // An index still building has nothing to answer with: the caller answers with keyword results instead of none.
+    if (!shown && partial)
+        throw MeaningUnavailable("the meaning index is still building (" + progress() + ")", true);
+    if (!json_output) {
+        if (!shown) text += "No indexed symbols" + std::string(scope.empty() ? "" : " under that path") + ".\n";
+        else text += "[snippets show the start of each symbol; lsp.read_symbol returns the rest; text chunks include their body; follow callers with lsp.find_referencing_symbols]\n";
+    }
     if (profile) {
         lap(slot(profile, &MeaningProfile::format_us), mark);
         lap(slot(profile, &MeaningProfile::total_us), search_started);
     }
-    if (const Json* format = arguments.get("output"); format && format->string() == "json") {
-        Json::Object reply{{"results", std::move(results)}, {"index", progress()}, {"partial", partial},
-                           {"model", embedder_state()}, {"cache_path", utf8(saved_path(root, index.profile).wstring())}};
+    if (json_output) {
+        Json::Object reply{{"results", std::move(results)}, {"index", progress()}, {"partial", partial}};
+        if (first_reply) {
+            reply.emplace("model", embedder_state());
+            reply.emplace("cache_path", utf8(saved_path(root, index.profile).wstring()));
+        }
         if (profile) reply["profile"] = profile->json();
+        if (first_reply) described.store(true);
         return Json::Object{{"text", Json(std::move(reply)).dump() + "\n"}};
     }
     if (profile) text += "[profile " + profile->json().dump() + "]\n";
+    if (first_reply) described.store(true);
     return Json::Object{{"text", std::move(text)}};
 }
 
 Ranker::DenseScorer meaning_hunk_scorer(const std::string& intent, const SearchContext& context,
-                                        EmbedClock::time_point deadline) {
-    return [intent, context, deadline](const std::vector<RankCandidate>& candidates,
+                                        EmbedClock::time_point deadline, MeaningQuery* shared) {
+    return [intent, context, deadline, shared](const std::vector<RankCandidate>& candidates,
                                        const std::shared_ptr<std::atomic_bool>& cancelled) {
-        const std::vector<float> q = question_vector(intent, deadline, cancelled);
+        if (cancelled && cancelled->load()) throw std::runtime_error("meaning search cancelled");
+        if (meaning_index().background_refresh.load())
+            throw MeaningUnavailable("the meaning index is still building (" + progress() + ")", true);
+        std::vector<float> q = shared && !shared->vector.empty() ? shared->vector :
+            question_vector(intent, deadline, cancelled);
         std::unique_lock<std::timed_mutex> held;
         refresh(context, deadline, cancelled, false, held);
         auto& index = meaning_index();
+        if (shared) {
+            shared->vector = q;
+            shared->profile = index.profile;
+        }
         const fs::path root = workspace_root(context);
         std::unordered_map<std::string_view, const FileEntry*> by_path;  // candidate path -> entry
         std::vector<double> scores(candidates.size(), -1.0);

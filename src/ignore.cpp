@@ -1,7 +1,16 @@
 #include "ignore.hpp"
+#if defined(_WIN32)
 #include "winfs.hpp"
+#else
+#include "filesystem_posix.hpp"
+#include "native_unicode.hpp"
+#include <fcntl.h>
+#endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cwctype>
@@ -14,6 +23,10 @@
 namespace shgrep {
 namespace {
 std::u32string ignore_characters(std::string_view text) {
+#if defined(__linux__)
+    return unicode::decode(text);
+#else
+
     const std::wstring wide = text.empty() ? std::wstring() : native_path(std::string(text)).wstring();
     std::u32string out;
     for (size_t i = 0; i < wide.size(); ++i) {
@@ -23,15 +36,26 @@ std::u32string ignore_characters(std::string_view text) {
         out.push_back(static_cast<char32_t>(c));
     }
     return out;
+#endif
 }
 // CONTRACT: matching ignores case, as Git does on Windows (core.ignorecase=true) and as NTFS names do.
 char32_t lower_case(char32_t c) {
+#if defined(__linux__)
+    return c;
+#else
+
     if (c < 0x80) return c >= U'A' && c <= U'Z' ? c + 32 : c;
     return c <= 0xFFFF ? static_cast<char32_t>(std::towlower(static_cast<wint_t>(c))) : c;
+#endif
 }
 char32_t upper_case(char32_t c) {
+#if defined(__linux__)
+    return c;
+#else
+
     if (c < 0x80) return c >= U'a' && c <= U'z' ? c - 32 : c;
     return c <= 0xFFFF ? static_cast<char32_t>(std::towupper(static_cast<wint_t>(c))) : c;
+#endif
 }
 bool equal_ignoring_case(std::string_view a, std::string_view b) {
     const auto ascii = [](std::string_view s) {
@@ -142,7 +166,13 @@ std::shared_ptr<const IgnorePattern> compile_ignore_glob(const std::string& patt
     return compiled;
 }
 bool ignore_glob(const IgnoreRule& rule, std::string_view value) {
+    // A pattern with no glob syntax is a plain name, and Git compares names the way the filesystem does: a Linux
+    // checkout has both "Build" and "build", so folding case there hides files git still shows.
+#ifdef _WIN32
     if (!rule.compiled) return equal_ignoring_case(rule.pattern, value);
+#else
+    if (!rule.compiled) return rule.pattern == value;
+#endif
     if (!rule.compiled->valid) return false;
     std::u32string text;
     try { text = ignore_characters(value); }
@@ -175,7 +205,15 @@ bool ignore_glob(const IgnoreRule& rule, std::string_view value) {
 
 namespace {
 // The contents of an open rule file of at most 1 MiB, without a UTF-8 BOM; false when it is not a readable file.
-bool read_rule_file(HANDLE file, std::string& contents) {
+bool read_rule_file(IgnoreDirectoryHandle file, std::string& contents) {
+#if defined(__linux__)
+    if (file < 0) return false;
+    try { contents = posix_fs::read_all(file, 1u << 20); }
+    catch (const std::runtime_error&) { return false; }
+    if (contents.starts_with("\xEF\xBB\xBF")) contents.erase(0, 3);
+    return true;
+#else
+
     FILE_ATTRIBUTE_TAG_INFO attributes{};
     LARGE_INTEGER size{};
     if (file == INVALID_HANDLE_VALUE ||
@@ -194,6 +232,7 @@ bool read_rule_file(HANDLE file, std::string& contents) {
     // Windows editors often save a BOM; it is not part of the first rule.
     if (contents.starts_with("\xEF\xBB\xBF")) contents.erase(0, 3);
     return true;
+#endif
 }
 
 // Appends the rules of one gitignore-syntax text whose rules are relative to `base`.
@@ -232,24 +271,57 @@ void parse_ignore_text(const std::string& contents, const std::string& base, std
 }
 
 std::wstring environment(const wchar_t* name) {
+#if defined(__linux__)
+    const std::string key = unicode::utf8(name);
+    const char* value = std::getenv(key.c_str());
+    return value ? unicode::wide(value) : std::wstring{};
+#else
+
     const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
     if (!size) return {};
     std::wstring value(size, L'\0');
     value.resize(GetEnvironmentVariableW(name, value.data(), size));
     return value;
+#endif
 }
 
 bool read_path(const std::wstring& path, std::string& contents) {
+#if defined(__linux__)
+    if (path.empty()) return false;
+    const std::string native = unicode::utf8(path);
+    posix_fs::Descriptor file(open(native.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    return file.value >= 0 && read_rule_file(file.value, contents);
+#else
+
     if (path.empty()) return false;
     Handle file(CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     return file && read_rule_file(file.h, contents);
+#endif
 }
 
 // Git's core.excludesFile from the user's config, else its default $XDG_CONFIG_HOME/git/ignore
 // (%USERPROFILE%\.config\git\ignore).
 std::wstring global_excludes_path() {
+#if defined(__linux__)
+    const auto join_path = [](std::wstring_view folder, std::wstring_view name) {
+        std::wstring result(folder);
+        if (!result.empty() && result.back() != L'/') result += L'/';
+        result += name;
+        return result;
+    };
+    const std::wstring home = environment(L"HOME");
+#else
     const std::wstring home = environment(L"USERPROFILE");
+#endif
+#if defined(__linux__)
+    const auto config_equal = [](std::string_view a, std::string_view b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+            [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+    };
+#else
+    const auto config_equal = equal_ignoring_case;
+#endif
     std::wstring xdg = environment(L"XDG_CONFIG_HOME");
     if (xdg.empty() && !home.empty()) xdg = join_path(home, L".config");
     std::wstring configured;
@@ -267,7 +339,7 @@ std::wstring global_excludes_path() {
             if (first == std::string::npos || line[first] == '#' || line[first] == ';') continue;
             line.erase(0, first);
             if (line.front() == '[') {
-                core = equal_ignoring_case(line.substr(0, std::min<size_t>(line.size(), 6)), "[core]");
+                core = config_equal(line.substr(0, std::min<size_t>(line.size(), 6)), "[core]");
                 continue;
             }
             const size_t equals = line.find('=');
@@ -279,11 +351,19 @@ std::wstring global_excludes_path() {
             if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
             for (size_t at = value.find("\\\\"); at != std::string::npos; at = value.find("\\\\", at + 1))
                 value.erase(at, 1);  // a config string doubles each backslash
-            if (!equal_ignoring_case(key, "excludesfile") || value.empty()) continue;
+            if (!config_equal(key, "excludesfile") || value.empty()) continue;
             std::wstring path;
-            try { path = native_path(value).wstring(); } catch (const std::exception&) { continue; }
+            try {
+#if defined(__linux__)
+                path = unicode::wide(value);
+#else
+                path = native_path(value).wstring();
+#endif
+            } catch (const std::exception&) { continue; }
             if ((path.starts_with(L"~/") || path.starts_with(L"~\\")) && !home.empty()) path = join_path(home, path.substr(2));
+#if defined(_WIN32)
             std::replace(path.begin(), path.end(), L'/', L'\\');
+#endif
             configured = path;  // a later setting wins, as in Git
         }
     }
@@ -291,15 +371,18 @@ std::wstring global_excludes_path() {
     return xdg.empty() ? std::wstring() : join_path(join_path(xdg, L"git"), L"ignore");
 }
 
-// The global excludes file's rules, read once per process; they apply below every root with the lowest precedence.
-const std::vector<IgnoreRule>& global_rules() {
-    static const std::vector<IgnoreRule> rules = [] {
-        std::vector<IgnoreRule> loaded;
-        std::string text;
-        if (read_path(global_excludes_path(), text)) parse_ignore_text(text, "", loaded);
-        return loaded;
-    }();
-    return rules;
+struct GlobalIgnoreRules {
+    std::string contents;
+    std::vector<IgnoreRule> rules;
+    uint64_t revision = 0;
+};
+
+std::atomic_uint64_t global_revision{0};
+
+std::atomic<std::shared_ptr<const GlobalIgnoreRules>>& global_rules() {
+    // Live-index workers can still match ignore rules during process shutdown.
+    static auto* rules = new std::atomic<std::shared_ptr<const GlobalIgnoreRules>>;
+    return *rules;
 }
 
 // One rule's verdict on `relative`: matched or not.
@@ -329,17 +412,53 @@ bool scoped_ignored(const IgnoreScope* scope, std::string_view relative, bool di
 }
 }
 
-void note_rule_file(std::wstring_view name, DWORD attributes, bool& gitignore, bool& dotignore, bool& git_dir) {
+void note_rule_file(std::wstring_view name, IgnoreAttributes attributes, bool& gitignore, bool& dotignore, bool& git_dir) {
+#if defined(__linux__)
+    constexpr IgnoreAttributes link = 0x400, directory = 0x10;
+    if (attributes & link) return;
+    if (attributes & directory) {
+        if (name == L".git") git_dir = true;
+    } else if (name == L".gitignore") gitignore = true;
+    else if (name == L".ignore" || name == L".shignore") dotignore = true;
+#else
+
     if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return;
     if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
         if (same_name(name, L".git")) git_dir = true;
     } else if (same_name(name, L".gitignore")) gitignore = true;
     // .shignore is shgrep's own ignore file; it rides with .ignore (read after it, so its rules win).
     else if (same_name(name, L".ignore") || same_name(name, L".shignore")) dotignore = true;
+#endif
 }
 
 void read_ignore_rules(const std::wstring& directory, const std::string& base, bool gitignore, bool dotignore,
-                       std::vector<IgnoreRule>& rules, HANDLE directory_handle, bool git_exclude) {
+                       std::vector<IgnoreRule>& rules, IgnoreDirectoryHandle directory_handle, bool git_exclude) {
+#if defined(__linux__)
+    (void)directory;
+    const auto read = [&](int parent, const char* name) {
+        try {
+            auto file = posix_fs::child_file(parent, name, O_RDONLY);
+            std::string contents;
+            if (read_rule_file(file.value, contents)) parse_ignore_text(contents, base, rules);
+        } catch (const std::runtime_error&) {
+            // Missing, linked, oversized and unreadable ignore files are skipped,
+            // matching the existing Windows ignore-file read contract.
+        }
+    };
+    if (git_exclude) {
+        try {
+            auto git = posix_fs::child_directory(directory_handle, ".git");
+            auto info = posix_fs::child_directory(git.value, "info");
+            read(info.value, "exclude");
+        } catch (const std::runtime_error&) {}
+    }
+    if (gitignore) read(directory_handle, ".gitignore");
+    if (dotignore) {
+        read(directory_handle, ".ignore");
+        read(directory_handle, ".shignore");
+    }
+#else
+
     (void)directory;  // Reads are bound to the already verified parent handle.
     std::string contents;
     // A repository's .git/info/exclude comes first, so the folder's own .gitignore overrides it, as in Git.
@@ -358,11 +477,37 @@ void read_ignore_rules(const std::wstring& directory, const std::string& base, b
         Handle file(open_relative(directory_handle, filename, false, denied));
         if (file && read_rule_file(file.h, contents)) parse_ignore_text(contents, base, rules);
     }
+#endif
+}
+
+uint64_t global_ignore_revision() {
+    using Clock = std::chrono::steady_clock;
+    static auto* mutex = new std::mutex;
+    static Clock::time_point next_check;
+    std::lock_guard lock(*mutex);
+    const auto current = global_rules().load();
+    const auto now = Clock::now();
+    if (current && now < next_check) return current->revision;
+    std::string contents;
+    if (!read_path(global_excludes_path(), contents)) contents.clear();
+    next_check = now + std::chrono::seconds(1);
+    if (current && current->contents == contents) return current->revision;
+    auto next = std::make_shared<GlobalIgnoreRules>();
+    next->contents = std::move(contents);
+    next->revision = current ? current->revision + 1 : 1;
+    parse_ignore_text(next->contents, "", next->rules);
+    global_rules().store(next);
+    global_revision.store(next->revision, std::memory_order_release);
+    return next->revision;
 }
 
 bool ignored_path(const IgnoreScope* scope, std::string_view relative, bool directory) {
+    thread_local std::shared_ptr<const GlobalIgnoreRules> global;
+    const uint64_t revision = global_revision.load(std::memory_order_acquire);
+    if (revision == 0) global_ignore_revision();
+    if (!global || global->revision != revision) global = global_rules().load();
     bool ignored = false;
-    for (const auto& rule : global_rules())
+    for (const auto& rule : global->rules)
         if (rule_matches(rule, relative, directory)) ignored = !rule.negated;
     return scoped_ignored(scope, relative, directory, ignored);
 }

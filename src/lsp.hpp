@@ -1,8 +1,10 @@
 #pragma once
 #include "files.hpp"
+#include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace shgrep {
 // A language-server transport/protocol failure, configuration error, or request timeout after readiness.
@@ -30,7 +32,9 @@ struct SymbolLookupFailure : std::runtime_error {
 // CONTRACT: every LspFailure reaches the model through this banner, which tells it to relay the failure to the
 //   user at once; fallback says what the output below it is (text matches, a plain read) or that there is none.
 std::string lsp_failure_banner(const std::string& detail, const std::string& fallback);
-// Resolve the direct LSP deadline without starting a server. Explicit top-level and nested values must agree.
+// Validate explicit top-level and nested timeouts before admitting a direct LSP request.
+std::optional<int64_t> lsp_explicit_timeout_ms(const Json& arguments);
+// Resolve the direct LSP deadline without starting a server.
 int64_t lsp_request_timeout_ms(const Json& arguments, const SearchContext& context,
                                const std::shared_ptr<std::atomic_bool>& cancelled);
 // Shared navigation, refactoring and lifecycle backend for the existing tool surface.
@@ -41,9 +45,30 @@ bool lsp_required(const std::filesystem::path& path, const std::filesystem::path
 bool lsp_read_required(const std::filesystem::path& path, const std::filesystem::path& root);
 std::string lsp_fallback_reason(const SourceText& source, const Json& arguments, const SearchContext& context,
                                 const std::shared_ptr<std::atomic_bool>& cancelled);
+// Phase 1: start every configured language server for these roots in the background, so the first semantic request
+// does not pay the launch and index kick. A failure is reported by the request that needs that server.
+void prewarm(const SearchContext& context, std::chrono::milliseconds budget);
 std::string require_text_access(const SourceText& source, const Json& arguments, const SearchContext& context,
                                 const std::shared_ptr<std::atomic_bool>& cancelled);
 bool lsp_configured(const SourceText& source, const SearchContext& context);
+// SHGREP_SEARCH_LSP_POLICY (research 11): "upgrade", the default, lets code reads and edits use symbol structure in the
+//   same response (a read window inside one symbol shows that symbol, a unique code text edit inside one symbol is
+//   applied, a symbol miss lists text matches); "status" keeps the earlier behaviour, for A/B runs. Read once.
+bool search_lsp_policy_upgrade();
+// One symbol of a file's outline: its name_path and 1-based first and last lines.
+struct SymbolSpan {
+    std::string name_path;
+    int64_t start_line = 0, end_line = 0;
+};
+// Optional text-window context from an already-loaded outline for the supplied source digest.
+std::optional<std::vector<SymbolSpan>> cached_symbol_spans(const SourceText& source, const SearchContext& context,
+                                                           const std::shared_ptr<std::atomic_bool>& cancelled);
+// The guard for a plain old_text edit (edit_file edits) of a programming file under the upgrade policy: each unique
+//   old_text that spans lines of two sibling symbols is refused with the calls to use instead (UsageError, nothing
+//   written); otherwise returns a one-line note naming where the edit lands. Ambiguous or missing old_text is left to
+//   edit_file, which refuses it with the matching lines.
+std::string code_text_edit_policy(const SourceText& source, const Json& arguments, const SearchContext& context,
+                                  const std::shared_ptr<std::atomic_bool>& cancelled);
 // Stable identity of configured server commands/settings/coverage; starts no backend.
 // root: the configured root whose servers are fingerprinted (the meaning index covers one root).
 std::string lsp_index_fingerprint(const SearchContext& context, const std::filesystem::path& root,
@@ -71,6 +96,10 @@ void start_language_servers(const SearchContext& context);
 void stop_language_server_warmup();
 Json lsp_query(const std::string& operation, const Json& arguments, const SearchContext& context,
                const std::shared_ptr<std::atomic_bool>& cancelled);
+// Stops every language-server session and joins its threads. Called at shutdown, before the process's statics are
+// destroyed: a session torn down by static destruction still has a reader or writer thread reading its members, which
+// ended the MCP server with an access violation (0xC0000005, 2026-11-22). Idempotent.
+void stop_all_sessions();
 // Outlines of many files at once, for the meaning index (#87): per language server, up to one documentSymbol request
 // per hardware thread is in flight, and files opened for it are closed again. files[i] is {path, sha256, outline}
 // with outline in the overview shape ({results: [symbol rows]}), or {path, error} when that file failed.

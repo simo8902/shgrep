@@ -1,7 +1,9 @@
 #include "external_diagnostics.hpp"
 #include "files.hpp"
 #include "process.hpp"
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 #include <algorithm>
 #include <charconv>
 #include <regex>
@@ -45,10 +47,72 @@ std::string expand_command_token(std::string_view value, const std::string& root
     }
     return result;
 }
-// Preserve valid UTF-8; decode legacy Windows compiler output using the current system code page.
+// UTF-16 text as UTF-8; an unpaired surrogate becomes U+FFFD.
+std::string utf16_to_utf8(const std::string& bytes, size_t start, bool little_endian) {
+    std::string out;
+    out.reserve(bytes.size() / 2);
+    const auto unit = [&](size_t at) {
+        const auto a = static_cast<unsigned char>(bytes[at]), b = static_cast<unsigned char>(bytes[at + 1]);
+        return static_cast<char32_t>(little_endian ? a | (b << 8) : (a << 8) | b);
+    };
+    const auto put = [&](char32_t c) {
+        if (c < 0x80) out += static_cast<char>(c);
+        else if (c < 0x800) { out += static_cast<char>(0xc0 | (c >> 6)); out += static_cast<char>(0x80 | (c & 0x3f)); }
+        else if (c < 0x10000) {
+            out += static_cast<char>(0xe0 | (c >> 12)); out += static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+            out += static_cast<char>(0x80 | (c & 0x3f));
+        } else {
+            out += static_cast<char>(0xf0 | (c >> 18)); out += static_cast<char>(0x80 | ((c >> 12) & 0x3f));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3f)); out += static_cast<char>(0x80 | (c & 0x3f));
+        }
+    };
+    for (size_t at = start; at + 1 < bytes.size(); at += 2) {
+        const char32_t c = unit(at);
+        if (c >= 0xd800 && c < 0xdc00 && at + 3 < bytes.size()) {
+            const char32_t low = unit(at + 2);
+            if (low >= 0xdc00 && low < 0xe000) {
+                put(0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00));
+                at += 2;
+                continue;
+            }
+        }
+        put(c >= 0xd800 && c < 0xe000 ? 0xfffd : c);
+    }
+    return out;
+}
+// The byte order of UTF-16 output, or 0 for none: a byte order mark, or (without one) ASCII-range text whose every
+// other byte is NUL, which MSVC tools and PowerShell redirection write. NULs are valid UTF-8, so the UTF-8 check alone
+// accepted such output and the diagnostic patterns never matched it (src-audit finding 78). 1 = LE, 2 = BE.
+int utf16_order(const std::string& bytes, size_t& start) {
+    start = 0;
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xff && static_cast<unsigned char>(bytes[1]) == 0xfe) {
+        start = 2;
+        return 1;
+    }
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xfe && static_cast<unsigned char>(bytes[1]) == 0xff) {
+        start = 2;
+        return 2;
+    }
+    const size_t sample = std::min<size_t>(bytes.size() & ~size_t{1}, 1024);
+    if (sample < 8) return 0;
+    size_t odd_nul = 0, even_nul = 0;
+    for (size_t i = 0; i < sample; ++i)
+        if (bytes[i] == '\0') ++(i % 2 ? odd_nul : even_nul);
+    if (odd_nul * 10 >= (sample / 2) * 9 && even_nul == 0) return 1;
+    if (even_nul * 10 >= (sample / 2) * 9 && odd_nul == 0) return 2;
+    return 0;
+}
+// Preserve valid UTF-8; decode UTF-16 output by its byte order; on Windows, decode other legacy compiler output using
+// the current system code page.
 std::string output_utf8(const std::string& bytes, std::string& encoding) {
     encoding = "utf-8";
     if (bytes.empty()) return {};
+    size_t start = 0;
+    if (const int order = utf16_order(bytes, start)) {
+        encoding = order == 1 ? "utf-16le" : "utf-16be";
+        return utf16_to_utf8(bytes, start, order == 1);
+    }
+#if defined(_WIN32)
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0))
         return bytes;
     encoding = "system-codepage-fallback";
@@ -63,6 +127,10 @@ std::string output_utf8(const std::string& bytes, std::string& encoding) {
     if (!WideCharToMultiByte(CP_UTF8, 0, wide.data(), count, result.data(), size, nullptr, nullptr))
         throw std::runtime_error("cannot encode compiler output as UTF-8");
     return result;
+#else
+    // Linux tool output is UTF-8 already; a byte that is not is written as U+FFFD when the response is serialized.
+    return bytes;
+#endif
 }
 int64_t line_number(const std::string& value) {
     int64_t number = 0;
@@ -93,21 +161,26 @@ std::string parse_line(std::string_view line) {
     }
     return result;
 }
+// omitted: set when a diagnostic past the 200-item limit was dropped. Reaching exactly 200 is not truncation: a
+//   warning-only build printing 200 warnings used to report items_truncated and successful=false (src-audit finding 70).
 J::Array parse_diagnostics(const std::string& output, const std::string& kind, const fs::path& directory,
                           int64_t maximum_severity, bool failed, const std::function<bool()>& out_of_time,
-                          bool& interrupted) {
+                          bool& interrupted, bool& omitted) {
     // out_of_time() may throw (cancellation); true stops parsing and keeps the items found so far.
     interrupted = false;
+    omitted = false;
+    constexpr size_t max_items = 200;
     static const std::regex gcc(R"(^\s*(.+):([0-9]+):([0-9]+):\s*(fatal error|error|warning|note):\s*(.*)$)");
     static const std::regex gcc_line(R"(^\s*(.+):([0-9]+):\s*(fatal error|error|warning|note):\s*(.*)$)");
-    static const std::regex msvc(R"(^\s*(.+)\(([0-9]+)(?:,([0-9]+))?\)\s*:\s*(fatal error|error|warning|note)\s*([A-Za-z][0-9]+)?\s*:\s*(.*)$)");
+    // Codes are letters then digits: C4996, LNK2019, and MSBuild's MSB3277 (src-audit finding 79).
+    static const std::regex msvc(R"(^\s*(.+)\(([0-9]+)(?:,([0-9]+))?\)\s*:\s*(fatal error|error|warning|note)\s*([A-Za-z]+[0-9]+)?\s*:\s*(.*)$)");
     static const std::regex cmake(R"(^\s*CMake (Error|Warning)(?: at | in )(.+?)(?::([0-9]+))?(?: \([^)]*\))?:\s*(.*)$)");
     static const std::regex linker(R"(^.*\b(fatal error|error)\s+(LNK[0-9]+):\s*(.*)$)");
     static const std::regex general(R"(^\s*(?:.+?:\s*)?(fatal error|error|warning|Error|Warning):\s*(.*)$)");
     J::Array result;
     std::istringstream lines(output);
     std::string line;
-    while (result.size() < 200 && std::getline(lines, line)) {
+    while (std::getline(lines, line)) {
         if (out_of_time()) {
             interrupted = true;
             break;
@@ -145,13 +218,19 @@ J::Array parse_diagnostics(const std::string& output, const std::string& kind, c
         } else if (std::regex_match(line, match, general)) {
             category = match[1] == "Warning" ? "warning" : match[1].str();
             message = match[2];
-        } else if (line.find("undefined reference") != std::string::npos ||
+        // GNU ld writes "undefined reference to `name'"; a summary such as "0 undefined references" is no
+        //   diagnostic and marked a clean build failed (src-audit finding 77).
+        } else if (line.find("undefined reference to") != std::string::npos ||
                    line.find("undefined symbol:") != std::string::npos ||
                    (line.find("ld.exe:") != std::string::npos && line.find("error:") != std::string::npos)) {
             category = "error"; message = line;
         } else continue;
         const int64_t severity = category == "warning" ? 2 : category == "note" ? 3 : 1;
         if (severity > maximum_severity) continue;
+        if (result.size() >= max_items) {
+            omitted = true;
+            break;
+        }
         if (message.empty()) message = category + " (see captured output for the following message)";
         truncate_utf8(message, 2048);
         J::Object item{{"severity", severity}, {"message", message}, {"source", kind}};
@@ -171,7 +250,10 @@ J::Array parse_diagnostics(const std::string& output, const std::string& kind, c
     if (failed && std::none_of(result.begin(), result.end(), [](const J& item) {
             return item.get("severity")->integer() == 1;
         })) {
-        if (result.size() >= 200) result.pop_back();
+        if (result.size() >= max_items) {
+            result.pop_back();
+            omitted = true;
+        }
         result.emplace_back(J::Object{{"severity", 1}, {"source", kind},
             {"message", "Command failed; see exit_code, error and output for the actual compiler/build failure."}});
     }
@@ -183,6 +265,7 @@ Json external_diagnostics(const std::string& kind, const Json& arguments, const 
     Clock::time_point deadline, const std::shared_ptr<std::atomic_bool>& cancelled) {
     if (kind != "compiler" && kind != "build") throw std::runtime_error("unknown external diagnostic check");
     if (context.read_only) throw std::runtime_error("external commands are disabled by --read-only");
+    if (context.code_work_only) throw std::runtime_error("compiler/build commands are disabled by --code-work-only");
     const auto check = [&] {
         if (cancelled && cancelled->load()) throw std::runtime_error("external check cancelled");
         if (Clock::now() >= deadline) throw std::runtime_error("external check request timed out");
@@ -267,14 +350,14 @@ Json external_diagnostics(const std::string& kind, const Json& arguments, const 
         // answer. Parsing gets a short allowance of its own and stops early rather than discarding the report.
         ran = true;
         const auto parse_deadline = Clock::now() + std::chrono::milliseconds(2000);
-        bool parse_interrupted = false;
+        bool parse_interrupted = false, parse_omitted = false;
         report["items"] = parse_diagnostics(output, kind, cwd, severity,
             captured.status != "completed" || !captured.exit_code || *captured.exit_code != 0,
             [&] {
                 if (cancelled && cancelled->load()) throw std::runtime_error("external check cancelled");
                 return Clock::now() >= parse_deadline;
-            }, parse_interrupted);
-        report["items_truncated"] = parse_interrupted || report.at("items").array().size() >= 200;
+            }, parse_interrupted, parse_omitted);
+        report["items_truncated"] = parse_interrupted || parse_omitted;
         if (parse_interrupted)
             report["items_note"] = "parsing stopped at its time allowance; the full captured text is in output";
         if (report.at("items_truncated").boolean() || captured.truncated ||
@@ -287,9 +370,13 @@ Json external_diagnostics(const std::string& kind, const Json& arguments, const 
                 after = read_source_text(context, path_text(scope.path));
             } catch (const std::exception& e) {
                 if (cancelled && cancelled->load()) throw;
-                // Past the deadline the reread can fail; the captured result is kept, marked unverified.
+                // Past the deadline the reread can fail; the captured result is kept, marked unverified. It cannot vouch
+                //   for the source revision, so it is neither complete nor successful (src-audit finding 76); exit_code
+                //   keeps the command's own result.
                 report["sha256"] = before->sha256;
                 report["completed_after_edit"] = false;
+                report["status"] = "unverified";
+                report["successful"] = false;
                 report["error"] = (captured.error.empty() ? std::string() : captured.error + "; ") +
                                   "cannot reread the source after the check (" + e.what() + "), so it may be stale";
                 return report;

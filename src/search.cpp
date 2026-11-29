@@ -1,4 +1,6 @@
 #include "search.hpp"
+#include "latency_trace.hpp"
+#include "observed.hpp"
 #include "tool_contracts.generated.hpp"
 #include "thread_safety.hpp"
 #include "backend.hpp"
@@ -9,14 +11,26 @@
 #include "meaning.hpp"
 #include "banner.hpp"
 #include "ignore.hpp"
+#include "lsp_watch.hpp"
 #include "teddy.hpp"
 #include "winfs.hpp"
 #include "path_match.hpp"
-
+#include "native_io.hpp"
+#if defined(__linux__)
+#include "native_unicode.hpp"
+#include "crypto_posix.hpp"
+#include <cerrno>
+#include <emmintrin.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/random.h>
+#include <unistd.h>
+#else
 #include <windows.h>
 #include <bcrypt.h>
 #include <winternl.h>
 #include <intrin.h>
+#endif
 #include <hs.h>
 #if defined(SHGREP_PCRE2)
 #include <pcre2.h>
@@ -27,12 +41,14 @@
 #include <array>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <ctime>
 #include <exception>
 #include <fstream>
 #include <functional>
@@ -57,6 +73,7 @@ namespace shgrep {
 namespace fs = std::filesystem;
 namespace {
 using Clock = std::chrono::steady_clock;
+bool valid_utf8(std::string_view text);  // defined below; pattern validation runs first
 // Opt-in per-worker phase timing for the diagnostic "profile" argument. Each worker writes only its own slot,
 // so the counters need no synchronization; alignas keeps slots on separate cache lines.
 #pragma warning(push)
@@ -68,17 +85,25 @@ struct alignas(64) WorkerProfile {
 };
 #pragma warning(pop)
 int64_t ticks() {
+#if defined(__linux__)
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+#else
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return now.QuadPart;
+#endif
 }
 int64_t ticks_to_us(int64_t t) {
+#if defined(__linux__)
+    return t / 1000;
+#else
     static const int64_t frequency = [] {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
         return f.QuadPart;
     }();
     return t * 1000000 / frequency;
+#endif
 }
 // Adds the elapsed ticks to *slot when stopped or destroyed; a null slot (profiling off) costs one branch.
 class PhaseTimer {
@@ -109,7 +134,11 @@ uint32_t bounded(const Json& obj, const char* key, uint32_t fallback, uint32_t m
     const Json* v = obj.get(key);
     if (!v) return fallback;
     int64_t n = v->integer();
-    if (n < min || n > max) throw std::runtime_error(std::string(key) + " is out of range");
+    // A usage refusal that names the accepted range: "max_results is out of range" alone left the agent to guess a
+    //   value and pay another request (Harbor multi-step-1, shgrep task 004).
+    if (n < min || n > max)
+        throw UsageError(std::string(key) + " is out of range: " + std::to_string(n) + "; accepted " +
+                         std::to_string(min) + "-" + std::to_string(max));
     return static_cast<uint32_t>(n);
 }
 std::vector<std::string> strings(const Json& obj, const char* key, size_t max_count = 1024, size_t max_length = 4096) {
@@ -126,7 +155,11 @@ bool glob_match(const std::string& pattern, const std::string& value) {
     if (path_has_unicode(pattern) || path_has_unicode(value)) return path_glob_unicode(pattern, value);
     size_t p = 0, v = 0, star = std::string::npos, retry = 0;
     while (v < value.size()) {
+        #if defined(__linux__)
+        auto fold = [](char c) { return static_cast<unsigned char>(c); };
+#else
         auto fold = [](char c) { return static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(c))); };
+#endif
         if (p < pattern.size() && (pattern[p] == '?' || fold(pattern[p]) == fold(value[v]))) { ++p; ++v; }
         else if (p < pattern.size() && pattern[p] == '*') { star = p++; retry = v; }
         else if (star != std::string::npos) { p = star + 1; v = ++retry; }
@@ -145,9 +178,18 @@ bool equals_folded(std::string_view a, std::string_view b) {
     return a.size() == b.size() &&
            std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return fold_ascii(x) == fold_ascii(y); });
 }
+
+bool path_equals(std::string_view a, std::string_view b) {
+#if defined(__linux__)
+    return a == b;
+#else
+    return equals_folded(a, b);
+#endif
+}
 struct Request {
     bool file_only = false, binary = false, insensitive = false, line = true;
     bool no_ignore = false, hidden = false, word = false, sniff_all = false, profile = false;
+    bool hidden_files = false;  // find_files named a dot file: hidden files are listed, hidden folders stay pruned
     bool invert = false, multiline = false, relative = false, paths_explicit = false;
     bool use_index = false;  // search only: consult the live index, else the snapshot built by `shgrep index`
     bool index_requested = false;  // the request named index, so the result explains how the index was used
@@ -176,10 +218,14 @@ struct Request {
     std::vector<std::wstring> excluded_directories;
 };
 bool contains_folded(std::string_view hay, std::string_view needle) {
+    #if defined(__linux__)
+    return hay.find(needle) != std::string_view::npos;
+    #else
     if (path_has_unicode(hay) || path_has_unicode(needle)) return path_contains_unicode(hay, needle);
     if (needle.empty()) return true;
     return std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
                        [](char x, char y) { return fold_ascii(x) == fold_ascii(y); }) != hay.end();
+    #endif
 }
 
 // File types for the `types` filter, named as in ripgrep/tgrep where they overlap. Globs are space-separated
@@ -240,6 +286,13 @@ void append_type_globs(const std::string& type, std::vector<std::string>& globs)
         }
         return;
     }
+    // A short alphanumeric name that is not a known type is read as a file extension ("in" for *.in): agents pass
+    // extensions as types, and refusing cost a turn (2026-11 agent runs). Anything else is still refused.
+    if (!type.empty() && type.size() <= 16 &&
+        std::all_of(type.begin(), type.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; })) {
+        globs.emplace_back("*." + type);
+        return;
+    }
     std::string names;
     for (const auto& known : file_types) {
         if (!names.empty()) names += ", ";
@@ -259,6 +312,7 @@ void reject_unknown_arguments(const std::string& tool, const Json& args) {
             auto& known = names[object.at("name").string()];
             for (const auto& entry : object.at("inputSchema").object().at("properties").object()) known.insert(entry.first);
             known.insert("profile");
+            known.insert("debug");
             known.insert("backend");
             known.insert("color");
         }
@@ -269,7 +323,7 @@ void reject_unknown_arguments(const std::string& tool, const Json& args) {
         if (known.contains(entry.first)) continue;
         std::string valid;
         for (const auto& name : known) {
-            if (name == "profile" || name == "backend" || name == "color") continue;
+            if (name == "profile" || name == "debug" || name == "backend" || name == "color") continue;
             if (!valid.empty()) valid += ", ";
             valid += name;
         }
@@ -410,14 +464,23 @@ Request parse_request(const std::string& tool, const Json& args, const SearchCon
         r.name_glob = text(args, "glob");
         if (r.exact_name.size() > 4096 || r.substring.size() > 4096 || r.name_glob.size() > 4096)
             throw std::runtime_error("filename filter is too long");
+        // A name that starts with a dot asks for a hidden file. Live: find .mcp.json returned "No files matched." and
+        // the agent took the file to be missing. Hidden folders (.git) stay pruned unless hidden is true.
+        if (!args.get("hidden")) {
+            const auto dot_named = [](std::string_view name) {
+                const size_t slash = name.find_last_of("/\\");
+                if (slash != std::string_view::npos) name.remove_prefix(slash + 1);
+                return name.size() > 1 && name.front() == '.';
+            };
+            r.hidden_files = dot_named(r.exact_name) || dot_named(r.name_glob) || dot_named(r.substring);
+        }
     } else {
         r.patterns = strings(args, "patterns", 1000, 4096);
         if (r.patterns.empty()) r.patterns = strings(args, "pattern", 1, 4096);
         if (r.patterns.empty()) throw std::runtime_error("at least one pattern is required");
         for (const auto& p : r.patterns) {
             if (p.empty()) throw std::runtime_error("empty patterns are unsupported");
-            if (!r.binary && (p.find('\0') != std::string::npos ||
-                MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p.data(), static_cast<int>(p.size()), nullptr, 0) == 0))
+            if (!r.binary && (p.find('\0') != std::string::npos || !valid_utf8(p)))
                 throw std::runtime_error("text patterns must be valid UTF-8 without NUL");
         }
         if (r.mode == "regex") for (const auto& p : r.patterns)
@@ -457,9 +520,13 @@ Request parse_request(const std::string& tool, const Json& args, const SearchCon
         if (!requested.empty()) throw std::runtime_error("give path or roots, not both");
         bool directory = false;
         const SourceText target = source_descriptor(context, text(args, "path"), &directory);
-        const std::wstring root = target.root.wstring(), full = target.path.wstring();
+        const std::wstring root = path_text(target.root), full = path_text(target.path);
+#if defined(__linux__)
+        if (!inside(full, root))
+#else
         if (full.size() < root.size() || CompareStringOrdinal(full.data(), static_cast<int>(root.size()), root.data(),
                                                               static_cast<int>(root.size()), TRUE) != CSTR_EQUAL)
+#endif
             throw std::runtime_error("path is outside the configured roots");
         std::wstring relative = full.substr(root.size());
         while (!relative.empty() && (relative.front() == L'\\' || relative.front() == L'/')) relative.erase(0, 1);
@@ -515,7 +582,7 @@ bool binary_extension(std::string_view name) {
 }
 
 bool name_prefilter(const Request& r, const std::string& name) {
-    if (r.file_only && !r.exact_name.empty() && !equals_folded(name, r.exact_name)) return false;
+    if (r.file_only && !r.exact_name.empty() && !path_equals(name, r.exact_name)) return false;
     return extension_passes(r, name) && type_passes(r, name);
 }
 
@@ -524,7 +591,7 @@ bool path_passes(const Request& r, const std::string& relative, const std::strin
     if (any_glob(r.excludes, relative, name)) return false;
     if (directory) return true;
     if (r.file_only) {
-        if (!r.exact_name.empty() && !equals_folded(name, r.exact_name)) return false;
+        if (!r.exact_name.empty() && !path_equals(name, r.exact_name)) return false;
         if (!r.substring.empty() && !contains_folded(name, r.substring) && !contains_folded(relative, r.substring)) return false;
         if (!r.name_glob.empty() && !glob_match(r.name_glob, name) && !glob_match(r.name_glob, relative)) return false;
     }
@@ -633,18 +700,38 @@ CompileSpec compile_spec(const Request& r) {
 }
 
 bool env_off(const wchar_t* name) {
+#if defined(__linux__)
+    const char* value = std::getenv(unicode::utf8(name).c_str());
+    return value && std::string_view(value) == "0";
+#else
     wchar_t value[4] = {};
     return GetEnvironmentVariableW(name, value, 4) == 1 && value[0] == L'0';
+#endif
 }
 
 bool env_on(const wchar_t* name) {
+#if defined(__linux__)
+    const char* value = std::getenv(unicode::utf8(name).c_str());
+    return value && std::string_view(value) == "1";
+#else
     wchar_t value[4] = {};
     return GetEnvironmentVariableW(name, value, 4) == 1 && value[0] == L'1';
+#endif
 }
 
 // SHGREP_WORKERS=N (1-256) overrides the walk's thread count, one per active processor by default, for the
 // worker-count sweep. Anything else is ignored.
 unsigned env_workers() {
+#if defined(__linux__)
+    const char* value = std::getenv("SHGREP_WORKERS");
+    if (!value || !*value || std::strlen(value) >= 8) return 0;
+    unsigned n = 0;
+    for (const char* at = value; *at; ++at) {
+        if (*at < '0' || *at > '9') return 0;
+        n = n * 10 + static_cast<unsigned>(*at - '0');
+    }
+    return n >= 1 && n <= 256 ? n : 0;
+#else
     wchar_t value[8] = {};
     const DWORD length = GetEnvironmentVariableW(L"SHGREP_WORKERS", value, 8);
     if (length == 0 || length >= 8) return 0;
@@ -654,6 +741,7 @@ unsigned env_workers() {
         n = n * 10 + static_cast<unsigned>(value[i] - L'0');
     }
     return n >= 1 && n <= 256 ? n : 0;
+#endif
 }
 
 
@@ -680,7 +768,71 @@ struct DbCache {
 //   not verify is ignored, so a planted database can never stand in for a query. Without the secret the cache is off.
 using CacheMac = std::array<unsigned char, 32>;
 const std::optional<CacheMac>& cache_secret() {
+#if defined(__linux__)
     static const std::optional<CacheMac> secret = []() -> std::optional<CacheMac> {
+        try {
+            const char* configured = std::getenv("XDG_CACHE_HOME");
+            const char* home = std::getenv("HOME");
+            fs::path base;
+            if (configured && *configured) {
+                base = native_path(configured);
+                if (!base.is_absolute()) return std::nullopt;
+                std::error_code failure;
+                fs::create_directories(base, failure);
+                if (failure) return std::nullopt;
+            } else {
+                if (!home || !*home) return std::nullopt;
+                const auto home_path = native_path(home);
+                if (!home_path.is_absolute()) return std::nullopt;
+                auto directory = posix_fs::open_directory(home_path);
+                (void)posix_fs::child_directory(directory.value, ".cache", true);
+                base = home_path / ".cache";
+            }
+            auto root = posix_fs::open_directory(base);
+            auto directory = posix_fs::child_directory(root.value, "shgrep", true);
+            const auto owner = posix_fs::metadata(directory.value);
+            if (owner.owner != geteuid() || (owner.mode & 0077)) return std::nullopt;
+            for (unsigned attempt = 0; attempt < 2; ++attempt) {
+                int descriptor;
+                do { descriptor = openat(directory.value, "db-cache.key",
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); }
+                while (descriptor < 0 && errno == EINTR);
+                posix_fs::Descriptor existing(descriptor);
+                if (existing.value >= 0) {
+                    struct stat info{};
+                    if (fstat(existing.value, &info) != 0 || !S_ISREG(info.st_mode) ||
+                        info.st_uid != geteuid() || (info.st_mode & 0077) ||
+                        info.st_nlink != 1 || info.st_size != 32) return std::nullopt;
+                    const auto bytes = posix_fs::read_all(existing.value, 32);
+                    CacheMac key{};
+                    std::memcpy(key.data(), bytes.data(), key.size());
+                    return key;
+                }
+                if (errno != ENOENT) return std::nullopt;
+                CacheMac key{};
+                for (size_t done = 0; done < key.size();) {
+                    const ssize_t got = getrandom(key.data() + done, key.size() - done, 0);
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) return std::nullopt;
+                    done += static_cast<size_t>(got);
+                }
+                try {
+                    posix_fs::StagedFile staged(directory.value);
+                    posix_fs::write_all(staged.file(), std::string_view(
+                        reinterpret_cast<const char*>(key.data()), key.size()));
+                    const auto result = staged.commit("db-cache.key");
+                    if (!result.durability_error.empty()) return std::nullopt;
+                    return key;
+                } catch (const std::runtime_error&) {
+                    // A concurrent process can publish its complete secret first.
+                }
+            }
+        } catch (const std::runtime_error&) {}
+        return std::nullopt;
+    }();
+    return secret;
+#else
+static const std::optional<CacheMac> secret = []() -> std::optional<CacheMac> {
         wchar_t base[MAX_PATH];
         const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
         if (!n || n >= MAX_PATH) return std::nullopt;
@@ -709,9 +861,16 @@ const std::optional<CacheMac>& cache_secret() {
         return std::nullopt;
     }();
     return secret;
+#endif
 }
 std::optional<CacheMac> cache_mac(std::string_view header, std::string_view body) {
+#if defined(__linux__)
     const auto& secret = cache_secret();
+    if (!secret) return std::nullopt;
+    try { return crypto::hmac_sha256(*secret, header, body); }
+    catch (const std::runtime_error&) { return std::nullopt; }
+#else
+const auto& secret = cache_secret();
     static const BCRYPT_ALG_HANDLE algorithm = [] {
         BCRYPT_ALG_HANDLE handle = nullptr;
         return BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&handle, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG))
@@ -729,23 +888,48 @@ std::optional<CacheMac> cache_mac(std::string_view header, std::string_view body
     BCryptDestroyHash(hash);
     if (!ok) return std::nullopt;
     return mac;
+#endif
 }
 
 // SAFETY: the cache must stay below the workspace. A link or junction at .shgrep or db-cache would send cache writes
 //   and retention deletes elsewhere, so the cache is off then; it is checked again right before writing or deleting.
 bool cache_dir_is_plain(const std::wstring& dir) {
-    const std::wstring parent = dir.substr(0, dir.rfind(L'\\'));
+#if defined(__linux__)
+    try {
+        const auto path = native_path(utf8(dir));
+        auto root = posix_fs::open_directory(path.parent_path().parent_path());
+        for (const auto& name : {path.parent_path().filename().native(), path.filename().native()}) {
+            int file;
+            do { file = openat(root.value, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW); }
+            while (file < 0 && errno == EINTR);
+            if (file < 0) return errno == ENOENT;
+            root.reset(file);
+        }
+        return true;
+    } catch (const std::runtime_error&) { return false; }
+#else
+const std::wstring parent = dir.substr(0, dir.rfind(L'\\'));
     for (const std::wstring* path : {&parent, &dir}) {
         const DWORD attributes = GetFileAttributesW(path->c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) continue;  // not created yet; created below as a plain folder
         if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
     }
     return true;
+#endif
 }
 
 // Resolved only when the in-memory database cache misses, so cached queries pay no extra open.
 DbCache db_cache_for(const SearchContext& context) {
+#if defined(__linux__)
     if (env_off(L"SHGREP_DB_CACHE") || context.allowed_roots.empty() || !cache_secret()) return {};
+    try {
+        auto root = posix_fs::open_directory(context.allowed_roots.front());
+        auto dir = join_path(join_path(final_path(root.value), cache_directory_name), L"db-cache");
+        if (!cache_dir_is_plain(dir)) return {};
+        return {std::move(dir), !context.read_only};
+    } catch (const std::runtime_error&) { return {}; }
+#else
+if (env_off(L"SHGREP_DB_CACHE") || context.allowed_roots.empty() || !cache_secret()) return {};
     Handle h(CreateFileW(absolute_long_path(context.allowed_roots.front()).c_str(), FILE_READ_ATTRIBUTES,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                          FILE_FLAG_BACKUP_SEMANTICS, nullptr));
@@ -757,6 +941,7 @@ DbCache db_cache_for(const SearchContext& context) {
     } catch (const std::runtime_error&) {
         return {};
     }
+#endif
 }
 
 std::string db_cache_key(const CompileSpec& spec) {
@@ -790,41 +975,69 @@ std::wstring db_cache_path(const std::wstring& dir, const std::string& key) {
         hash *= 1099511628211ull;
     }
     wchar_t name[32] = {};
+#if defined(__linux__)
+    std::swprintf(name, std::size(name), L"/%016llx.hsdb", static_cast<unsigned long long>(hash));
+#else
     swprintf_s(name, L"\\%016llx.hsdb", static_cast<unsigned long long>(hash));
+#endif
     return dir + name;
 }
 
 // The cache folder <root>\<metadata>\db-cache, opened by handle one component at a time (winfs.hpp), and the file name
 // for key inside it.
 Handle open_cache_directory(const std::wstring& dir, bool create) {
-    const size_t cache_at = dir.rfind(L'\\');
+#if defined(__linux__)
+    try {
+        const auto path = native_path(utf8(dir));
+        auto root = posix_fs::open_directory(path.parent_path().parent_path());
+        auto metadata = posix_fs::child_directory(root.value, path.parent_path().filename().native(), create);
+        auto cache = posix_fs::child_directory(metadata.value, path.filename().native(), create);
+        return Handle(cache.release());
+    } catch (const std::runtime_error&) { return Handle{}; }
+#else
+const size_t cache_at = dir.rfind(L'\\');
     if (cache_at == std::wstring::npos) return Handle{};
     const std::wstring parent = dir.substr(0, cache_at);
     const size_t meta_at = parent.rfind(L'\\');
     if (meta_at == std::wstring::npos) return Handle{};
     const std::wstring root = parent.substr(0, meta_at), meta = parent.substr(meta_at + 1), cache = dir.substr(cache_at + 1);
     return open_metadata_directory(root, {std::wstring_view(meta), std::wstring_view(cache)}, create);
+#endif
 }
 std::wstring db_cache_name(const std::wstring& dir, const std::string& key) {
     const std::wstring path = db_cache_path(dir, key);
+#if defined(__linux__)
+    return path.substr(path.rfind(L'/') + 1);
+#else
     return path.substr(path.rfind(L'\\') + 1);
+#endif
 }
 
 HsDatabase load_cached_database(const std::wstring& dir, const std::string& key) {
     const Handle directory = open_cache_directory(dir, false);
     if (!directory) return nullptr;
+    std::string data;
+#if defined(__linux__)
+    try {
+        auto file = posix_fs::child_file(directory.h, utf8(db_cache_name(dir, key)), O_RDONLY);
+        const auto info = posix_fs::metadata(file.value);
+        if (info.size < 16 || info.size > (256ull << 20)) return nullptr;
+        data = posix_fs::read_all(file.value, 256ull << 20);
+    } catch (const std::runtime_error&) { return nullptr; }
+#else
     Handle file;
     if (!open_metadata_entry(directory.h, db_cache_name(dir, key), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, file))
         return nullptr;
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file.h, &size) || size.QuadPart < 16 || size.QuadPart > (256ll << 20)) return nullptr;
-    std::string data(static_cast<size_t>(size.QuadPart), '\0');
+    data.assign(static_cast<size_t>(size.QuadPart), '\0');
     for (size_t done = 0; done < data.size();) {
         DWORD got = 0;
         const auto want = static_cast<DWORD>(std::min<size_t>(data.size() - done, 1u << 20));
         if (!ReadFile(file.h, data.data() + done, want, &got, nullptr) || got == 0) return nullptr;
         done += got;
     }
+#endif
     uint64_t key_length = 0;
     std::memcpy(&key_length, data.data() + 8, sizeof(key_length));
     if (std::memcmp(data.data(), db_cache_magic, sizeof(db_cache_magic)) != 0 || key_length != key.size() ||
@@ -848,6 +1061,40 @@ void store_cached_database(const std::wstring& dir, const std::string& key, cons
     const Handle directory = open_cache_directory(dir, true);
     if (!directory) return;
     const std::wstring name = db_cache_name(dir, key);
+#if defined(__linux__)
+    try {
+        const uint64_t key_length = key.size();
+        std::string header(db_cache_magic, sizeof(db_cache_magic));
+        header.append(reinterpret_cast<const char*>(&key_length), sizeof(key_length));
+        header += key;
+        const auto mac = cache_mac(header, std::string_view(serialized.get(), length));
+        if (!mac) return;
+        posix_fs::StagedFile staged(directory.h);
+        posix_fs::write_all(staged.file(), header);
+        posix_fs::write_all(staged.file(), std::string_view(reinterpret_cast<const char*>(mac->data()), mac->size()));
+        posix_fs::write_all(staged.file(), std::string_view(serialized.get(), length));
+        const std::string destination = utf8(name);
+        std::optional<posix_fs::Identity> previous;
+        struct stat info{};
+        if (fstatat(directory.h, destination.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(info.st_mode)) return;
+            previous = posix_fs::Identity{info.st_dev, info.st_ino};
+        } else if (errno != ENOENT) return;
+        (void)staged.commit(destination, previous ? &*previous : nullptr);
+        std::vector<std::pair<uint64_t, std::string>> files;
+        for (const auto& entry : posix_fs::entries(directory.h)) {
+            if (!entry.metadata.regular() || !entry.name.ends_with(".hsdb")) continue;
+            const auto& stamp = entry.metadata.modified;
+            files.emplace_back(static_cast<uint64_t>(stamp.tv_sec) * 1000000000 +
+                static_cast<uint64_t>(stamp.tv_nsec), entry.name);
+        }
+        std::sort(files.begin(), files.end());
+        for (size_t i = 0; i + db_cache_files < files.size(); ++i)
+            (void)unlinkat(directory.h, files[i].second.c_str(), 0);
+    } catch (const std::runtime_error&) {
+        // Persistence is optional; the just-compiled database remains in memory.
+    }
+#else
     static std::atomic<uint64_t> serial{0};
     const std::wstring temp = name + L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++serial) + L".tmp";
     Handle file;
@@ -890,6 +1137,7 @@ void store_cached_database(const std::wstring& dir, const std::string& key, cons
     if (files.size() <= db_cache_files) return;
     std::sort(files.begin(), files.end());
     for (size_t i = 0; i + db_cache_files < files.size(); ++i) delete_metadata_entry(directory.h, files[i].second);
+#endif
 }
 
 std::runtime_error unsupported_backend(Backend backend, const std::string& why) {
@@ -993,6 +1241,9 @@ struct Database {
                 return;
             }
 #endif
+            if (spec.regex && !spec.binary)
+                message += ". Search uses regex; set mode=literal to search the pattern as text.";
+            if (spec.regex && !spec.binary) throw RegexCompileFailure(message);
             throw std::runtime_error(message);
         }
         error.reset();
@@ -1056,8 +1307,9 @@ struct Database {
             if (!compiled) {
                 PCRE2_UCHAR message[256] = {};
                 pcre2_get_error_message(code, message, sizeof(message));
-                throw std::runtime_error("pattern " + std::to_string(i) + ": " +
-                                         reinterpret_cast<const char*>(message) + " at offset " + std::to_string(offset));
+                throw RegexCompileFailure("pattern " + std::to_string(i) + ": " +
+                                         reinterpret_cast<const char*>(message) + " at offset " + std::to_string(offset) +
+                                         ". Search uses regex; set mode=literal to search the pattern as text.");
             }
             // PERF: JIT-compile the complete-match path; a pattern JIT cannot handle runs on the interpreter.
             compiled_jit.push_back(pcre2_jit_compile(compiled.get(), PCRE2_JIT_COMPLETE) == 0);
@@ -1297,18 +1549,17 @@ InvertedLines invert_lines(std::string_view text, std::vector<Event> matched, ui
     return out;
 }
 
-bool seek(HANDLE h, uint64_t offset) {
-    LARGE_INTEGER pos; pos.QuadPart = static_cast<LONGLONG>(offset);
-    return SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) != 0;
+bool seek(native_io::File h, uint64_t offset) {
+    return native_io::seek(h, offset);
 }
 
 // CONTRACT: Sampling only classifies an already oversized file; it never proves text contents.
-std::optional<bool> probe_binary(HANDLE h, uint64_t size) {
+std::optional<bool> probe_binary(native_io::File h, uint64_t size) {
     std::array<char, 4096> sample{};
     if (!seek(h, 0)) return std::nullopt;
-    DWORD got = 0;
-    DWORD want = static_cast<DWORD>(std::min<uint64_t>(sample.size(), size));
-    if (want && (!ReadFile(h, sample.data(), want, &got, nullptr) || got != want))
+    uint32_t got = 0;
+    uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(sample.size(), size));
+    if (want && (!native_io::read(h, sample.data(), want, got) || got != want))
         return std::nullopt;
     if (got >= 2) {
         unsigned char first = static_cast<unsigned char>(sample[0]);
@@ -1320,25 +1571,25 @@ std::optional<bool> probe_binary(HANDLE h, uint64_t size) {
         return true;
     if (size > sample.size()) {
         if (!seek(h, size - sample.size())) return std::nullopt;
-        if (!ReadFile(h, sample.data(), static_cast<DWORD>(sample.size()), &got, nullptr) ||
-            got != static_cast<DWORD>(sample.size())) return std::nullopt;
+        if (!native_io::read(h, sample.data(), static_cast<uint32_t>(sample.size()), got) ||
+            got != static_cast<uint32_t>(sample.size())) return std::nullopt;
         if (std::find(sample.begin(), sample.end(), '\0') != sample.end()) return true;
     }
     return false;
 }
 // nullopt when the window cannot be read; the caller counts a file error instead of showing empty context.
 template<class Interrupted>
-std::optional<std::string> read_window(HANDLE h, uint64_t start, uint64_t end, Interrupted&& interrupted) {
+std::optional<std::string> read_window(native_io::File h, uint64_t start, uint64_t end, Interrupted&& interrupted) {
     if (end < start || end - start > SIZE_MAX || !seek(h, start)) return std::nullopt;
     const size_t length = static_cast<size_t>(end - start);
     std::string out;
     while (out.size() < length) {
         if (interrupted()) return std::nullopt;
         const size_t used = out.size();
-        const DWORD want = static_cast<DWORD>(std::min<size_t>(length - used, 1u << 20));
+        const uint32_t want = static_cast<uint32_t>(std::min<size_t>(length - used, 1u << 20));
         out.resize(used + want);
-        DWORD read = 0;
-        if (!ReadFile(h, out.data() + used, want, &read, nullptr) || !read) return std::nullopt;
+        uint32_t read = 0;
+        if (!native_io::read(h, out.data() + used, want, read) || !read) return std::nullopt;
         out.resize(used + read);
     }
     return out;
@@ -1374,6 +1625,17 @@ size_t utf8_width(const unsigned char* p, size_t i, size_t n) {
     return length;
 }
 
+// Index of the lowest set bit; `mask` is never zero.
+inline unsigned long first_set_bit(unsigned long mask) {
+#if defined(_WIN32)
+    unsigned long index = 0;
+    _BitScanForward(&index, mask);
+    return index;
+#else
+    return static_cast<unsigned long>(__builtin_ctz(mask));
+#endif
+}
+
 bool valid_utf8(std::string_view s) {
     const auto* p = reinterpret_cast<const unsigned char*>(s.data());
     const size_t n = s.size();
@@ -1382,9 +1644,7 @@ bool valid_utf8(std::string_view s) {
         if (i + 16 <= n) {
             const int mask = _mm_movemask_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i)));
             if (mask == 0) { i += 16; continue; }
-            unsigned long first = 0;
-            _BitScanForward(&first, static_cast<unsigned long>(mask));
-            i += first;
+            i += first_set_bit(static_cast<unsigned long>(mask));
         } else if (p[i] < 0x80) {
             ++i;
             continue;
@@ -1546,9 +1806,7 @@ DecodedText decode_text(std::string_view raw) {
         if (i + 16 <= n) {
             const int mask = _mm_movemask_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i)));
             if (mask == 0) { i += 16; continue; }
-            unsigned long first = 0;
-            _BitScanForward(&first, static_cast<unsigned long>(mask));
-            i += first;
+            i += first_set_bit(static_cast<unsigned long>(mask));
         } else if (p[i] < 0x80) {
             ++i;
             continue;
@@ -1566,7 +1824,7 @@ DecodedText decode_text(std::string_view raw) {
     return out;
 }
 // nullopt when the file cannot be read back; cancellation and timeout set state instead.
-std::optional<std::vector<uint64_t>> lines_for(HANDLE h, const std::vector<Event>& events, std::vector<char>& buffer,
+std::optional<std::vector<uint64_t>> lines_for(native_io::File h, const std::vector<Event>& events, std::vector<char>& buffer,
                                                const std::shared_ptr<std::atomic_bool>& cancelled, Clock::time_point deadline,
                                                std::string& state) {
     std::vector<uint64_t> lines(events.size(), 0);
@@ -1580,8 +1838,8 @@ std::optional<std::vector<uint64_t>> lines_for(HANDLE h, const std::vector<Event
         while (done < events[index].from) {
             if (cancelled->load()) { state = "cancelled"; return lines; }
             if (Clock::now() >= deadline) { state = "timeout"; return lines; }
-            DWORD want = static_cast<DWORD>(std::min<uint64_t>(buffer.size(), events[index].from - done)), got = 0;
-            if (!ReadFile(h, buffer.data(), want, &got, nullptr) || got == 0) return std::nullopt;
+            uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), events[index].from - done)), got = 0;
+            if (!native_io::read(h, buffer.data(), want, got) || got == 0) return std::nullopt;
             line += std::count(buffer.begin(), buffer.begin() + got, '\n');
             done += got;
         }
@@ -1632,6 +1890,8 @@ struct Control {
 struct TextBlock {
     std::string path, text;
     uint32_t units = 1;
+    // A block shown whole (add_hit_symbols): its key joins pack_memory once the text is returned unchanged.
+    std::string shown_key;
     // Set when the text lives in the request's TextSpill (text is then empty).
     bool spilled = false;
     uint64_t spill_offset = 0, spill_length = 0;
@@ -1696,6 +1956,53 @@ constexpr uint64_t text_spill_threshold = 64ull << 20;
 // one, and deleted by Windows when the last handle closes, even if the process dies. Appends need the caller's lock;
 // reads happen after the writers have finished.
 class TextSpill {
+#if defined(__linux__)
+
+public:
+    uint64_t size() const { return size_; }
+    uint64_t append(std::string_view text) {
+        if (!file_) create();
+        if (size_ > static_cast<uint64_t>((std::numeric_limits<off_t>::max)()) ||
+            text.size() > static_cast<uint64_t>((std::numeric_limits<off_t>::max)()) - size_)
+            io_failure("write", EFBIG);
+        const uint64_t offset = size_;
+        for (size_t done = 0; done < text.size();) {
+            const auto wanted = std::min<size_t>(text.size() - done, 1u << 24);
+            const ssize_t put = pwrite(file_.h, text.data() + done, wanted, static_cast<off_t>(offset + done));
+            if (put < 0 && errno == EINTR) continue;
+            if (put <= 0) io_failure("write", put < 0 ? errno : EIO);
+            done += static_cast<size_t>(put);
+        }
+        size_ += text.size();
+        return offset;
+    }
+    void read(uint64_t offset, uint64_t length, std::string& bytes) const {
+        if (offset > size_ || length > size_ - offset || length > bytes.max_size())
+            io_failure("read", EINVAL);
+        bytes.resize(static_cast<size_t>(length));
+        for (size_t done = 0; done < bytes.size();) {
+            const auto wanted = std::min<size_t>(bytes.size() - done, 1u << 24);
+            const ssize_t got = pread(file_.h, bytes.data() + done, wanted, static_cast<off_t>(offset + done));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) io_failure("read", got < 0 ? errno : EIO);
+            done += static_cast<size_t>(got);
+        }
+    }
+private:
+    [[noreturn]] static void io_failure(const char* action, int code) {
+        throw std::runtime_error(std::string("cannot ") + action +
+            " the temporary file that holds large search output (Linux error " +
+            std::to_string(code) + "); narrow the search or free disk space in the temporary folder");
+    }
+    void create() {
+        auto directory = posix_fs::open_directory(fs::temp_directory_path());
+        auto opened = posix_fs::temporary_file(directory.value);
+        file_ = Handle(opened.release());
+    }
+    Handle file_;
+    uint64_t size_ = 0;
+#else
+
 public:
     uint64_t size() const { return size_; }
     uint64_t append(std::string_view text) {
@@ -1755,6 +2062,7 @@ private:
     }
     Handle file_;
     uint64_t size_ = 0;
+#endif
 };
 
 // Request-wide results and counters shared by all workers.
@@ -1897,23 +2205,38 @@ bool shrink_context(Json& item, size_t excess) {
 }
 
 // Keeps a lines block's first `keep` matched lines (the ':' lines), dropping what follows and a trailing "--".
-std::string keep_matched_lines(const Request& r, const std::string& text, const std::string& display, uint32_t keep) {
+std::string keep_matched_lines(const Request& r, const std::string& text, const std::string& display, uint32_t keep,
+                               bool preserve_whole_block = false) {
     const std::string prefix = painted(r, display);
     uint32_t matched = 0;
+    std::string whole;
     for (size_t pos = 0; pos < text.size();) {
         const size_t newline = text.find('\n', pos);
         const size_t next = newline == std::string::npos ? text.size() : newline + 1;
+        bool as_context = false;
         if (text.compare(pos, prefix.size(), prefix) == 0 && pos + prefix.size() < text.size() && text[pos + prefix.size()] == ':') {
             if (matched == keep) {
-                std::string kept = text.substr(0, pos);
-                if (kept.ends_with("--\n")) kept.resize(kept.size() - 3);
-                return kept;
+                if (!preserve_whole_block) {
+                    std::string kept = text.substr(0, pos);
+                    if (kept.ends_with("--\n")) kept.resize(kept.size() - 3);
+                    return kept;
+                }
+                as_context = true;
+            } else ++matched;
+        }
+        if (preserve_whole_block) {
+            const size_t beginning = whole.size();
+            whole.append(text, pos, next - pos);
+            if (as_context) {
+                const size_t separator = beginning + prefix.size();
+                whole[separator] = '-';
+                const size_t line_end = whole.find(':', separator + 1);
+                if (line_end != std::string::npos) whole[line_end] = '-';
             }
-            ++matched;
         }
         pos = next;
     }
-    return text;
+    return preserve_whole_block ? std::move(whole) : text;
 }
 
 void publish(const Request& r, Outcome& out, Control& control, std::vector<Candidate>& items, size_t content_budget) {
@@ -2387,6 +2710,525 @@ std::optional<std::pair<uint64_t, uint64_t>> enclosing_block(std::string_view te
     return std::make_pair(first, last);
 }
 
+// ---- Ranked hunks with their enclosing block ---------------------------------------------------------------------
+// CONTRACT (ranked lines output, without block): each returned hunk is led by
+//   "[in <signature> | lines A-B]", the block that encloses its first matched line by enclosing_block's heuristic
+//   (brace languages and Python: the outermost function, else the innermost type). Each of the best hit_body_hunks
+//   hunks whose block fits the caller's WholeBlockCaps (lines, code bytes, and the reply's total rendered bytes for
+//   whole blocks) shows that block whole in grep form (N: matched, N- context), and its lead line says "whole block";
+//   a lower-ranked hunk of the same file whose matched lines all lie inside a block shown whole is folded into it.
+//   The search tool shows whole blocks also when the request sets context lines, unless it sets them to 0;
+//   investigate leaves them out when context lines are set. A hunk without line numbers, without an enclosing block
+//   or in a file that cannot be read is returned unchanged.
+// CONTRACT: a block that an earlier search of this process returned whole (same path, lines and text), or that a read
+//   of this process showed in full at the file's current revision (observed.hpp), is not shown again: the hunk keeps
+//   only its matched lines and its lead line says "whole block shown earlier". An edited block has new text and is
+//   shown again. Why: in Harbor turns-fix-3 the repl printed one 26-line block twice in a batch
+//   and one 19-line block three times across calls (code-mode-002/003), and every repeat rides in later requests.
+//   Why: after a ranked search agents read the hit files next (Codex pilot 2026-11-12: 1 search, then 3 read_file
+//   calls), and every extra model request re-sends 20-30k tokens of context. The language server would name the
+//   symbol exactly, but costs a cold start of seconds; this heuristic costs one pass over at most 10 files.
+// CONTRACT (whole-block caps): the search tool (ranked and scan order) shows blocks of up to 120 lines and 8000 code
+//   bytes, at most whole_block_reply_bytes of rendered whole blocks per reply; investigate keeps 40 lines and 6000
+//   bytes inside its own 8 KB pack. Why: Harbor multi-step-1: after 14 of 16 shgrep searches the agent read the hit
+//   functions next (80-105 line windows), and the 40-line cap or the context-lines rule had left them out; every
+//   extra request re-sends about 18k tokens. 20000 rendered bytes keep a ranked reply inline below offload_text_bytes
+//   with the other hunks and notes (the old 3 x 40-line worst case was about 22 KB).
+constexpr size_t hit_body_hunks = 3;
+constexpr size_t hit_body_line_bytes = 400;
+constexpr size_t whole_block_reply_bytes = 20000;
+struct WholeBlockCaps {
+    uint64_t lines = 0;  // most lines of a block shown whole
+    size_t bytes = 0;    // most code bytes of a block shown whole
+    size_t total = 0;    // most rendered bytes of all whole blocks in one reply (SIZE_MAX: no reply cap)
+};
+constexpr WholeBlockCaps search_whole_blocks{120, 8000, whole_block_reply_bytes};
+constexpr WholeBlockCaps pack_whole_blocks{40, 6000, SIZE_MAX};
+
+struct RankedHunk {
+    std::string path, text;         // display path; grep-style output lines
+    std::vector<uint64_t> matched;  // matched line numbers, ascending
+    uint32_t units = 0;
+    std::string shown_key;          // set when the hunk shows a block whole: remembered once the block is delivered
+};
+
+struct HitFile {
+    std::string text;
+    std::vector<size_t> line_starts;
+    std::vector<BraceBlock> blocks;
+    BlockSyntax syntax = BlockSyntax::none;
+    uint64_t lines() const { return line_starts.size(); }
+    // Line `number` (1-based, at most lines()) without its line end.
+    std::string_view line(uint64_t number) const {
+        const size_t begin = line_starts[static_cast<size_t>(number - 1)];
+        size_t end = number < line_starts.size() ? line_starts[static_cast<size_t>(number)] : text.size();
+        while (end > begin && (text[end - 1] == '\n' || text[end - 1] == '\r')) --end;
+        return std::string_view(text).substr(begin, end - begin);
+    }
+};
+
+HitFile load_hit_file(std::string text, std::string_view display) {
+    HitFile file;
+    file.syntax = block_syntax(display);
+    file.text = std::move(text);
+    file.line_starts.push_back(0);
+    for (size_t i = 0; i < file.text.size(); ++i)
+        if (file.text[i] == '\n') file.line_starts.push_back(i + 1);
+    if (file.syntax == BlockSyntax::braces)
+        file.blocks = brace_blocks(file.text, display.size() >= 3 && display.compare(display.size() - 3, 3, ".rs") == 0);
+    return file;
+}
+
+struct HitSymbol {
+    uint64_t first = 0, last = 0;  // 1-based lines of the block
+    std::string label;             // its signature on one line, at most 120 bytes
+};
+
+// The block enclosing `line` and its signature: the header lines up to the opening brace (or the def/class line),
+// without the comments, attributes and decorators above it.
+std::optional<HitSymbol> hit_symbol(const HitFile& file, uint64_t line) {
+    if (file.syntax == BlockSyntax::none || line == 0 || line > file.lines()) return std::nullopt;
+    size_t offset = file.line_starts[static_cast<size_t>(line - 1)];
+    while (offset < file.text.size() && (file.text[offset] == ' ' || file.text[offset] == '\t')) ++offset;
+    uint64_t header_last = 0;
+    const auto block = enclosing_block(file.text, file.line_starts, file.syntax, file.blocks, offset, &header_last);
+    if (!block || block->first == 0 || block->second > file.lines() || block->first > block->second) return std::nullopt;
+    HitSymbol symbol{block->first, block->second, {}};
+    for (uint64_t at = block->first; at <= header_last && at <= block->second && symbol.label.size() <= 160; ++at) {
+        std::string_view part = file.line(at);
+        while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+        if (part.empty() || part.starts_with("//") || part.starts_with("/*") || part.starts_with("*") ||
+            part.starts_with("#") || (part.starts_with("[") && part.ends_with("]")) ||
+            (part.starts_with("@") && at < header_last)) continue;
+        if (!symbol.label.empty()) symbol.label += ' ';
+        symbol.label.append(part);
+    }
+    while (!symbol.label.empty() && (symbol.label.back() == '{' || symbol.label.back() == ':' || symbol.label.back() == ' '))
+        symbol.label.pop_back();
+    if (symbol.label.size() > 120) {
+        size_t cut = 120;
+        while (cut > 0 && (static_cast<unsigned char>(symbol.label[cut]) & 0xc0) == 0x80) --cut;
+        symbol.label.resize(cut);
+        symbol.label += "...";
+    }
+    if (symbol.label.empty()) return std::nullopt;
+    return symbol;
+}
+
+// CONTRACT (nearby blocks): when add_hit_symbols is asked for them, the first hunk of each of the first nearby_files
+//   files that has a lead ends with one line "[nearby in this file: <signature> | lines A-B; ...]" naming up to
+//   nearby_blocks other blocks of that file (hit_symbol's blocks: outermost functions, else innermost types), the ones
+//   closest to the hunk's block, in line order. Blocks that enclose the hunk's block or lead another returned hunk are
+//   left out, signatures are cut to nearby_label_bytes, and the line is added only within the hunk's rendered budget.
+//   Why: 44-58% of agents' function-level misses happen after they reach the right file, and naming the sibling blocks
+//   next to the hit raised function-level localization and saved 2-4 steps for three of four models (RepoNav, arXiv
+//   2609.08355). The line costs about 60 tokens per file; added context below about 1.2k tokens does not raise cost
+//   under prompt caching (arXiv 2611.22238).
+constexpr size_t nearby_files = 3, nearby_blocks = 3, nearby_label_bytes = 80, nearby_candidates = 24;
+
+std::string nearby_line(const HitFile& file, const HitSymbol& own, const std::set<std::pair<uint64_t, uint64_t>>& skip,
+                        const std::function<void()>& check) {
+    // Header lines of the blocks hit_symbol can name, as (distance from own block, line).
+    std::vector<std::pair<uint64_t, uint64_t>> starts;
+    const auto add_start = [&](uint64_t line) {
+        if (line >= own.first && line <= own.last) return;  // inside the hunk's own block
+        starts.emplace_back(line < own.first ? own.first - line : line - own.last, line);
+    };
+    if (file.syntax == BlockSyntax::braces) {
+        const std::string_view text = file.text;
+        for (size_t i = 0; i < file.blocks.size(); ++i) {
+            if ((i & 1023) == 0) check();
+            const BraceBlock& block = file.blocks[i];
+            const std::string_view header = text.substr(block.header, block.open - block.header);
+            const std::string_view word = header_word(header);
+            if (word == "namespace" || word == "extern" || control_word(word)) continue;
+            if (!type_word(word) && header.find('(') == std::string_view::npos) continue;
+            add_start(static_cast<uint64_t>(std::upper_bound(file.line_starts.begin(), file.line_starts.end(), block.open) -
+                                            file.line_starts.begin()));
+        }
+    } else if (file.syntax == BlockSyntax::indent) {
+        for (uint64_t line = 1; line <= file.lines(); ++line) {
+            if ((line & 1023) == 0) check();
+            std::string_view s = file.line(line);
+            while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+            if (s.starts_with("def ") || s.starts_with("async def ") || s.starts_with("class ")) add_start(line);
+        }
+    }
+    std::sort(starts.begin(), starts.end());
+    std::vector<HitSymbol> picked;
+    std::set<std::pair<uint64_t, uint64_t>> named;
+    for (size_t i = 0; i < starts.size() && i < nearby_candidates && picked.size() < nearby_blocks; ++i) {
+        check();
+        std::optional<HitSymbol> symbol = hit_symbol(file, starts[i].second);
+        if (!symbol) continue;
+        const std::pair<uint64_t, uint64_t> range{symbol->first, symbol->last};
+        if (range == std::pair<uint64_t, uint64_t>{own.first, own.last} || skip.contains(range) || !named.insert(range).second)
+            continue;
+        if (symbol->first <= own.first && symbol->last >= own.last) continue;  // encloses the hunk's block
+        if (symbol->label.size() > nearby_label_bytes) {
+            size_t cut = nearby_label_bytes;
+            while (cut > 0 && (static_cast<unsigned char>(symbol->label[cut]) & 0xc0) == 0x80) --cut;
+            symbol->label.resize(cut);
+            symbol->label += "...";
+        }
+        picked.push_back(std::move(*symbol));
+    }
+    if (picked.empty()) return {};
+    std::sort(picked.begin(), picked.end(), [](const HitSymbol& a, const HitSymbol& b) { return a.first < b.first; });
+    std::string line = "[nearby in this file: ";
+    for (size_t i = 0; i < picked.size(); ++i) {
+        if (i) line += "; ";
+        line += picked[i].label + " | lines " + std::to_string(picked[i].first) + "-" + std::to_string(picked[i].last);
+    }
+    return line + "]\n";
+}
+
+// Applies the contracts above to the ranked hunks, best first. read returns a file's text by display path, or nullopt.
+// shown_before, when set, says whether a whole block was delivered earlier: by its key, or by its display path and
+// 1-based line range. nearby adds the nearby-blocks line (CONTRACT at nearby_line).
+void add_hit_symbols(std::vector<RankedHunk>& hunks, bool whole_blocks, const WholeBlockCaps& caps,
+                     const std::function<std::optional<std::string>(const std::string&)>& read,
+                     const std::function<void()>& check, size_t rendered_budget,
+                     const std::function<bool(const std::string&, const std::string&, uint64_t, uint64_t)>& shown_before = {},
+                     bool nearby = false) {
+    struct Entry {
+        const HitFile* file = nullptr;
+        std::optional<HitSymbol> symbol;
+        bool whole = false, folded = false, repeated = false;
+    };
+    std::map<std::string, std::optional<HitFile>> files;  // by display path; map nodes keep their address
+    std::vector<Entry> entries(hunks.size());
+    // The file is read again here, after the scan. A hunk whose matched lines no longer hold the text the scan showed
+    //   came from another revision: it keeps its scanned text, with no block lead and no expansion, so no line is
+    //   marked as a match that the current file does not have (src-audit finding 67). Shown text can be cut ("...")
+    //   or escaped ("\x"); a cut line is compared by its shown part, an escaped one is not compared.
+    const auto same_revision = [](const RankedHunk& hunk, const HitFile& file) {
+        for (size_t at = 0; at < hunk.text.size();) {
+            const size_t end = std::min(hunk.text.find('\n', at), hunk.text.size());
+            std::string_view line(hunk.text.data() + at, end - at);
+            at = end + 1;
+            if (line.size() <= hunk.path.size() || !line.starts_with(hunk.path) || line[hunk.path.size()] != ':') continue;
+            line.remove_prefix(hunk.path.size() + 1);
+            uint64_t number = 0;
+            size_t digits = 0;
+            while (digits < line.size() && digits < 19 && line[digits] >= '0' && line[digits] <= '9')
+                number = number * 10 + static_cast<uint64_t>(line[digits++] - '0');
+            if (!digits || digits >= line.size() || line[digits] != ':') continue;
+            line.remove_prefix(digits + 1);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (number == 0 || number > file.lines()) return false;
+            if (line.find("\\x") != std::string_view::npos) continue;
+            if (line.starts_with("...")) line.remove_prefix(3);
+            if (line.ends_with("...")) line.remove_suffix(3);
+            if (file.line(number).find(line) == std::string_view::npos) return false;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < hunks.size(); ++i) {
+        check();
+        const RankedHunk& hunk = hunks[i];
+        if (hunk.matched.empty()) continue;
+        const auto [slot, added] = files.try_emplace(hunk.path);
+        if (added && block_syntax(hunk.path) != BlockSyntax::none)
+            if (auto text = read(hunk.path)) slot->second = load_hit_file(std::move(*text), hunk.path);
+        if (!slot->second || !same_revision(hunk, *slot->second)) continue;
+        entries[i].file = &*slot->second;
+        entries[i].symbol = hit_symbol(*slot->second, hunk.matched.front());
+    }
+    size_t whole_spent = 0;  // rendered bytes of the blocks shown whole so far (caps.total)
+    for (size_t i = 0; whole_blocks && i < hunks.size() && i < hit_body_hunks; ++i) {
+        check();
+        Entry& entry = entries[i];
+        if (!entry.symbol || entry.folded) continue;
+        const HitSymbol& symbol = *entry.symbol;
+        const HitFile& file = *entry.file;
+        if (symbol.last - symbol.first + 1 > caps.lines) continue;
+        size_t bytes = 0;
+        bool long_line = false;
+        for (uint64_t line = symbol.first; line <= symbol.last; ++line) {
+            const size_t size = file.line(line).size();
+            bytes += size + 1;
+            long_line = long_line || size > hit_body_line_bytes;
+        }
+        const size_t rows = static_cast<size_t>(symbol.last - symbol.first + 1);
+        const size_t rendered = bytes + rows * (hunks[i].path.size() + 24) + symbol.label.size() + 64;
+        if (long_line || bytes > caps.bytes || rendered > rendered_budget ||
+            (caps.total != SIZE_MAX && whole_spent + rendered > caps.total)) continue;
+        whole_spent += rendered;
+        entry.whole = true;
+        RankedHunk& hunk = hunks[i];
+        std::set<uint64_t> matched(hunk.matched.begin(), hunk.matched.end());
+        for (size_t j = i + 1; j < hunks.size(); ++j) {
+            const RankedHunk& other = hunks[j];
+            if (entries[j].folded || other.path != hunk.path || other.matched.empty() ||
+                other.matched.front() < symbol.first || other.matched.back() > symbol.last) continue;
+            matched.insert(other.matched.begin(), other.matched.end());
+            hunk.units += other.units;
+            entries[j].folded = true;
+        }
+        std::string text;
+        const auto add_line = [&](uint64_t line) {
+            const char mark = matched.contains(line) ? ':' : '-';
+            text += hunk.path;
+            text += mark;
+            text += std::to_string(line);
+            text += mark;
+            text.append(file.line(line));
+            text += '\n';
+        };
+        // The key names the block by path, lines and text, so an edited block is new.
+        std::string block_text;
+        for (uint64_t line = symbol.first; line <= symbol.last; ++line) {
+            block_text.append(file.line(line));
+            block_text += '\n';
+        }
+        std::string key = "block\n" + hunk.path + "\n" + std::to_string(symbol.first) + "-" +
+                          std::to_string(symbol.last) + "\n" + source_text_digest(block_text);
+        if (shown_before && shown_before(key, hunk.path, symbol.first, symbol.last)) {
+            entry.repeated = true;
+            whole_spent -= rendered;  // only the matched lines are shown again
+            for (const uint64_t line : matched)
+                if (line <= file.lines()) add_line(line);
+        } else {
+            for (uint64_t line = symbol.first; line <= symbol.last; ++line) add_line(line);
+            // The hunk's own matched lines after the block (nearby matches share a hunk) stay in the output.
+            for (const uint64_t line : matched)
+                if (line > symbol.last && line <= file.lines()) add_line(line);
+            if (shown_before) hunk.shown_key = std::move(key);
+        }
+        hunk.text = std::move(text);
+    }
+    // Blocks that lead a returned hunk, by display path: the nearby line names other blocks.
+    std::map<std::string, std::set<std::pair<uint64_t, uint64_t>>> led_blocks;
+    if (nearby)
+        for (size_t i = 0; i < hunks.size(); ++i)
+            if (!entries[i].folded && entries[i].symbol)
+                led_blocks[hunks[i].path].emplace(entries[i].symbol->first, entries[i].symbol->last);
+    std::set<std::string> nearby_done;
+    std::vector<RankedHunk> kept;
+    kept.reserve(hunks.size());
+    for (size_t i = 0; i < hunks.size(); ++i) {
+        if (entries[i].folded) continue;
+        RankedHunk& hunk = hunks[i];
+        if (entries[i].symbol) {
+            const HitSymbol& symbol = *entries[i].symbol;
+            hunk.text.insert(0, "[in " + symbol.label + " | lines " + std::to_string(symbol.first) + "-" +
+                                std::to_string(symbol.last) +
+                                (entries[i].repeated ? ", whole block shown earlier"
+                                 : entries[i].whole ? ", whole block" : "") + "]\n");
+            if (nearby && nearby_done.size() < nearby_files && nearby_done.insert(hunk.path).second) {
+                std::string line = nearby_line(*entries[i].file, symbol, led_blocks[hunk.path], check);
+                if (!line.empty() && hunk.text.size() + line.size() <= rendered_budget) {
+                    if (!hunk.text.empty() && hunk.text.back() != '\n') hunk.text += '\n';
+                    hunk.text += line;
+                }
+            }
+        }
+        kept.push_back(std::move(hunk));
+    }
+    hunks = std::move(kept);
+}
+
+// The hunk's lead line and its matched lines (path:N:text), without context lines (path-N-text).
+std::string matched_lines_only(const std::string& text, const std::string& path) {
+    std::string out;
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = text.find('\n', at);
+        const size_t next = end == std::string::npos ? text.size() : end + 1;
+        const std::string_view line(text.data() + at, next - at);
+        if (line.starts_with("[in ") ||
+            (line.size() > path.size() && line.starts_with(path) && line[path.size()] == ':'))
+            out.append(line);
+        at = next;
+    }
+    if (!out.empty() && out.back() != '\n') out += '\n';
+    return out;
+}
+
+// Whole blocks still allowed in one scan-order reply, shared by its files in scan order.
+struct ScanWholeBlocks {
+    size_t slots = 0;  // blocks
+    size_t bytes = 0;  // rendered bytes
+};
+
+// The scan-order counterpart of add_hit_symbols' lead lines (CONTRACT at run_unlocked's scan-order leads). text holds
+// one file's grep-style lines: path:N:text matched, path-N-text context, "--" between hunks. Returns the text with a
+// lead before each hit whose enclosing block differs from the lead before it, or nullopt when no hit has an
+// enclosing block or a matched line no longer holds the scanned text (the file changed since the scan).
+// With whole, the enclosing blocks of the first matched lines that fit search_whole_blocks and whole's budget are
+// shown whole in place of the hunk lines inside them, each once, led by "[in ... | lines A-B, whole block]"; the
+// context lines of those hunks outside the block are left out, their matched lines stay. whole is charged for them.
+std::optional<std::string> scan_order_leads(const std::string& path, std::string_view text, const HitFile& file,
+                                            ScanWholeBlocks* whole = nullptr) {
+    struct Line {
+        std::string_view text;
+        uint64_t number = 0;  // 0: no line number
+        bool matched = false;
+    };
+    std::vector<std::vector<Line>> hunks(1);
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = text.find('\n', at);
+        const size_t next = end == std::string_view::npos ? text.size() : end + 1;
+        const std::string_view line = text.substr(at, next - at);
+        at = next;
+        if (line == "--\n" || line == "--") { hunks.emplace_back(); continue; }
+        Line parsed{line};
+        if (line.size() > path.size() && line.starts_with(path) &&
+            (line[path.size()] == ':' || line[path.size()] == '-')) {
+            const char separator = line[path.size()];
+            const std::string_view rest = line.substr(path.size() + 1);
+            uint64_t number = 0;
+            size_t digits = 0;
+            while (digits < rest.size() && digits < 19 && rest[digits] >= '0' && rest[digits] <= '9')
+                number = number * 10 + static_cast<uint64_t>(rest[digits++] - '0');
+            if (digits && digits < rest.size() && rest[digits] == separator && number) {
+                parsed.number = number;
+                parsed.matched = separator == ':';
+            }
+            if (parsed.matched) {
+                // The same revision test as add_hit_symbols: a cut line ("...") is compared by its shown part, an
+                //   escaped one ("\x") is not compared.
+                if (parsed.number > file.lines()) return std::nullopt;
+                std::string_view code = rest.substr(digits + 1);
+                while (!code.empty() && (code.back() == '\n' || code.back() == '\r')) code.remove_suffix(1);
+                if (code.find("\\x") == std::string_view::npos) {
+                    if (code.starts_with("...")) code.remove_prefix(3);
+                    if (code.ends_with("...")) code.remove_suffix(3);
+                    if (file.line(parsed.number).find(code) == std::string_view::npos) return std::nullopt;
+                }
+            }
+        }
+        hunks.back().push_back(parsed);
+    }
+    // Blocks shown whole, chosen in scan order from the matched lines.
+    std::vector<HitSymbol> expanded;
+    std::set<uint64_t> matched_numbers;
+    for (const auto& hunk : hunks)
+        for (const Line& line : hunk)
+            if (line.matched) matched_numbers.insert(line.number);
+    const auto expanded_at = [&](uint64_t number) -> size_t {
+        for (size_t e = 0; e < expanded.size(); ++e)
+            if (number >= expanded[e].first && number <= expanded[e].last) return e;
+        return SIZE_MAX;
+    };
+    for (const uint64_t number : matched_numbers) {
+        if (!whole || !whole->slots) break;
+        if (expanded_at(number) != SIZE_MAX) continue;
+        std::optional<HitSymbol> symbol = hit_symbol(file, number);
+        if (!symbol || symbol->last - symbol->first + 1 > search_whole_blocks.lines) continue;
+        size_t bytes = 0;
+        bool long_line = false;
+        for (uint64_t at = symbol->first; at <= symbol->last; ++at) {
+            const size_t size = file.line(at).size();
+            bytes += size + 1;
+            long_line = long_line || size > hit_body_line_bytes;
+        }
+        const size_t rows = static_cast<size_t>(symbol->last - symbol->first + 1);
+        const size_t rendered = bytes + rows * (path.size() + 24) + symbol->label.size() + 64;
+        if (long_line || bytes > search_whole_blocks.bytes || rendered > whole->bytes) continue;
+        --whole->slots;
+        whole->bytes -= rendered;
+        expanded.push_back(std::move(*symbol));
+    }
+    std::string out;
+    out.reserve(text.size() + 512);
+    std::pair<uint64_t, uint64_t> current{0, 0};  // lines of the block the last lead named; {0, 0}: none
+    bool led = false;
+    const auto lead = [&](uint64_t number, std::string& sink) {
+        const std::optional<HitSymbol> symbol = hit_symbol(file, number);
+        const std::pair<uint64_t, uint64_t> key = symbol ? std::pair<uint64_t, uint64_t>{symbol->first, symbol->last}
+                                                         : std::pair<uint64_t, uint64_t>{0, 0};
+        if (key == current) return;
+        if (symbol) {
+            sink += "[in " + symbol->label + " | lines " + std::to_string(symbol->first) + "-" +
+                    std::to_string(symbol->last) + "]\n";
+            led = true;
+        } else {
+            sink += "[outside any block]\n";
+        }
+        current = key;
+    };
+    if (expanded.empty()) {
+        for (size_t h = 0; h < hunks.size(); ++h) {
+            if (h) out += "--\n";
+            const auto& hunk = hunks[h];
+            // A hunk with context lines reads as one piece of code: one lead, from its first matched line.
+            const bool has_context = std::any_of(hunk.begin(), hunk.end(), [](const Line& line) {
+                return line.number && !line.matched;
+            });
+            if (has_context) {
+                const auto first = std::find_if(hunk.begin(), hunk.end(), [](const Line& line) { return line.matched; });
+                if (first != hunk.end()) lead(first->number, out);
+            }
+            for (const Line& line : hunk) {
+                if (!has_context && line.matched) lead(line.number, out);
+                out.append(line.text);
+            }
+        }
+        if (!led) return std::nullopt;
+        return out;
+    }
+    std::vector<bool> emitted(expanded.size(), false);
+    const auto emit_block = [&](size_t e, std::string& sink) {
+        const HitSymbol& symbol = expanded[e];
+        sink += "[in " + symbol.label + " | lines " + std::to_string(symbol.first) + "-" + std::to_string(symbol.last) +
+                ", whole block]\n";
+        for (uint64_t at = symbol.first; at <= symbol.last; ++at) {
+            const char mark = matched_numbers.contains(at) ? ':' : '-';
+            sink += path;
+            sink += mark;
+            sink += std::to_string(at);
+            sink += mark;
+            sink.append(file.line(at));
+            sink += '\n';
+        }
+        emitted[e] = true;
+        led = true;
+        current = {symbol.first, symbol.last};
+    };
+    bool any_piece = false;
+    for (const auto& hunk : hunks) {
+        std::string piece;
+        const bool touches = std::any_of(hunk.begin(), hunk.end(), [&](const Line& line) {
+            return line.number && expanded_at(line.number) != SIZE_MAX;
+        });
+        if (!touches) {
+            // The same lead rule as above for a hunk outside every block shown whole.
+            const bool has_context = std::any_of(hunk.begin(), hunk.end(), [](const Line& line) {
+                return line.number && !line.matched;
+            });
+            if (has_context) {
+                const auto first = std::find_if(hunk.begin(), hunk.end(), [](const Line& line) { return line.matched; });
+                if (first != hunk.end()) lead(first->number, piece);
+            }
+            for (const Line& line : hunk) {
+                if (!has_context && line.matched) lead(line.number, piece);
+                piece.append(line.text);
+            }
+        } else {
+            for (const Line& line : hunk) {
+                if (!line.number) {
+                    piece.append(line.text);
+                    continue;
+                }
+                if (const size_t e = expanded_at(line.number); e != SIZE_MAX) {
+                    if (!emitted[e]) emit_block(e, piece);
+                    continue;
+                }
+                if (!line.matched) continue;  // context outside the block shown whole
+                lead(line.number, piece);
+                piece.append(line.text);
+            }
+        }
+        if (piece.empty()) continue;
+        if (any_piece) out += "--\n";
+        out += piece;
+        any_piece = true;
+    }
+    if (!led) return std::nullopt;
+    return out;
+}
+
 // first_line is the line number of text[0]; lines before min_line are never printed (a chunked scan printed them
 // already), and lines up to context_through are printed as context still owed by an earlier chunk's match.
 // first_printed/last_printed, when given, receive the first and last line numbers printed (0 for none).
@@ -2655,7 +3497,7 @@ struct TextBytes {
 
 // The measured path: file_size comes from the open handle. A NUL in the first block marks the file binary
 // before the rest is read. Returns nullopt when the file was skipped or failed; counters and file_state are set.
-std::optional<TextBytes> read_measured_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size,
+std::optional<TextBytes> read_measured_text(const ScanShared& s, Worker& w, native_io::File h, uint64_t file_size,
                                             const std::string& display, std::string& file_state,
                                             TextReservation& reservation) {
     const Request& r = s.r;
@@ -2676,9 +3518,9 @@ std::optional<TextBytes> read_measured_text(const ScanShared& s, Worker& w, HAND
     }
     // PERF: like rg/tgrep, a NUL in the first block marks the file binary before the rest is read.
     // UTF-16 text starts with a BOM and legitimately contains NUL bytes.
-    const DWORD head_want = static_cast<DWORD>(std::min<uint64_t>(file_size, binary_probe_bytes));
-    DWORD head = 0;
-    if (head_want && (!ReadFile(h, w.buffer.data(), head_want, &head, nullptr) || head == 0)) {
+    const uint32_t head_want = static_cast<uint32_t>(std::min<uint64_t>(file_size, binary_probe_bytes));
+    uint32_t head = 0;
+    if (head_want && (!native_io::read(h, w.buffer.data(), head_want, head) || head == 0)) {
         ++out.errors;
         return std::nullopt;
     }
@@ -2706,9 +3548,9 @@ std::optional<TextBytes> read_measured_text(const ScanShared& s, Worker& w, HAND
     bool read_failed = false;
     while (read < size) {
         if (const char* why = s.control.interrupted()) { file_state = why; break; }
-        DWORD got = 0;
-        DWORD want = static_cast<DWORD>(std::min<size_t>(w.buffer.size(), size - read));
-        if (!ReadFile(h, raw + read, want, &got, nullptr) || got == 0) {
+        uint32_t got = 0;
+        uint32_t want = static_cast<uint32_t>(std::min<size_t>(w.buffer.size(), size - read));
+        if (!native_io::read(h, raw + read, want, got) || got == 0) {
             read_failed = true;
             break;
         }
@@ -2716,9 +3558,9 @@ std::optional<TextBytes> read_measured_text(const ScanShared& s, Worker& w, HAND
     }
     ++out.files;
     out.bytes += read;
-    LARGE_INTEGER current_size{};
-    if (file_state == "complete" && (!GetFileSizeEx(h, &current_size) ||
-        static_cast<uint64_t>(current_size.QuadPart) != file_size)) read_failed = true;
+    uint64_t current_size = 0;
+    if (file_state == "complete" && (!native_io::size(h, current_size) ||
+        current_size != file_size)) read_failed = true;
     if (read_failed) { ++out.errors; return std::nullopt; }
     if (file_state != "complete") return std::nullopt;
     return TextBytes{raw, read, utf16, true};
@@ -2726,7 +3568,7 @@ std::optional<TextBytes> read_measured_text(const ScanShared& s, Worker& w, HAND
 
 // CONTRACT: file_size is the directory listing's size for files up to binary_probe_bytes and the handle's
 // measured size otherwise.
-std::optional<TextBytes> read_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size,
+std::optional<TextBytes> read_text(const ScanShared& s, Worker& w, native_io::File h, uint64_t file_size,
                                    const std::string& display, std::string& file_state, TextReservation& reservation) {
     if (file_size <= binary_probe_bytes && file_size <= s.r.max_file_bytes) {
         // PERF: small files, the bulk of a source tree, take one ReadFile straight into the scan buffer with room
@@ -2734,20 +3576,20 @@ std::optional<TextBytes> read_text(const ScanShared& s, Worker& w, HANDLE h, uin
         // whole-file pass in scan_text.
         // CONTRACT: a short ReadFile on a disk file means EOF, so the bytes read are the file's current contents
         // even if it shrank since listing. A full read means it grew; it is re-measured and read from the start.
-        const DWORD room = static_cast<DWORD>(file_size) + 1;
-        DWORD got = 0;
+        const uint32_t room = static_cast<uint32_t>(file_size) + 1;
+        uint32_t got = 0;
         char* raw = w.raw_buffer(room);
-        if (!ReadFile(h, raw, room, &got, nullptr)) {
+        if (!native_io::read(h, raw, room, got)) {
             ++s.out.errors;
             return std::nullopt;
         }
         if (got < room) return TextBytes{raw, got, got >= 2 && w.head_is_utf16(), false};
-        LARGE_INTEGER size{}, start{};
-        if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || !SetFilePointerEx(h, start, nullptr, FILE_BEGIN)) {
+        uint64_t size = 0;
+        if (!native_io::size(h, size) || !native_io::seek(h, 0)) {
             ++s.out.errors;
             return std::nullopt;
         }
-        file_size = static_cast<uint64_t>(size.QuadPart);
+        file_size = size;
     }
     return read_measured_text(s, w, h, file_size, display, file_state, reservation);
 }
@@ -2820,10 +3662,10 @@ const char* run_text_scan(const ScanShared& s, Worker& w, std::string_view text,
     return nullptr;
 }
 
-bool scan_large_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size, const std::string& display,
+bool scan_large_text(const ScanShared& s, Worker& w, native_io::File h, uint64_t file_size, const std::string& display,
                      uint32_t remaining, std::string& file_state, std::vector<Candidate>& items);
 
-void scan_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size, const std::string& display,
+void scan_text(const ScanShared& s, Worker& w, native_io::File h, uint64_t file_size, const std::string& display,
                uint32_t remaining, std::string& file_state, std::vector<Candidate>& items) {
     // Requests that are not line_local (multiline, invert, block, patterns that see past a line) read whole files.
     if (file_size > chunked_text_bytes && file_size <= s.r.max_file_bytes && s.r.line_local &&
@@ -2991,7 +3833,7 @@ void scan_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size, con
 //   byte offsets continue across chunks, and the output equals a whole-file scan's. The file is read up to the size
 //   it had when it was opened, so a log that is still being appended to is searched as of that moment. Returns
 //   false, with the file rewound, for UTF-16, which only the whole-file path decodes.
-bool scan_large_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size, const std::string& display,
+bool scan_large_text(const ScanShared& s, Worker& w, native_io::File h, uint64_t file_size, const std::string& display,
                      uint32_t remaining, std::string& file_state, std::vector<Candidate>& items) {
     const Request& r = s.r;
     Outcome& out = s.out;
@@ -3028,8 +3870,8 @@ bool scan_large_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_siz
             const size_t want = static_cast<size_t>(std::min<uint64_t>(lookahead, file_size - read_total));
             account((static_cast<uint64_t>(old) + want + prefix.size()) * 6);
             pending.resize(old + want);
-            DWORD got = 0;
-            const bool ok = ReadFile(h, pending.data() + old, static_cast<DWORD>(want), &got, nullptr) != 0;
+            uint32_t got = 0;
+            const bool ok = native_io::read(h, pending.data() + old, static_cast<uint32_t>(want), got) != 0;
             pending.resize(old + got);
             read_total += got;
             if (!ok || got == 0) { read_failed = true; return; }  // unreadable, or shorter than when opened
@@ -3039,8 +3881,7 @@ bool scan_large_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_siz
     if (read_failed) { ++out.errors; return true; }
     const auto byte = [&](size_t i) { return static_cast<unsigned char>(pending[i]); };
     if (pending.size() >= 2 && ((byte(0) == 0xff && byte(1) == 0xfe) || (byte(0) == 0xfe && byte(1) == 0xff))) {
-        LARGE_INTEGER start{};
-        if (!SetFilePointerEx(h, start, nullptr, FILE_BEGIN)) { ++out.errors; return true; }
+        if (!native_io::seek(h, 0)) { ++out.errors; return true; }
         return false;
     }
     // PERF: like the whole-file read, a NUL in the first block marks the file binary before the rest is read.
@@ -3244,7 +4085,7 @@ bool scan_large_text(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_siz
     return true;
 }
 
-void scan_binary(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size, const std::string& display,
+void scan_binary(const ScanShared& s, Worker& w, native_io::File h, uint64_t file_size, const std::string& display,
                  uint32_t remaining, std::string& file_state, std::vector<Candidate>& items) {
     const Request& r = s.r;
     Outcome& out = s.out;
@@ -3277,9 +4118,9 @@ void scan_binary(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size, c
     bool read_failed = false;
     while (consumed < file_size) {
         if (const char* why = s.control.interrupted()) { file_state = why; break; }
-        DWORD want = static_cast<DWORD>(std::min<uint64_t>(w.buffer.size() - carry, file_size - consumed));
-        DWORD got = 0;
-        if (!ReadFile(h, w.buffer.data() + carry, want, &got, nullptr) || !got) { read_failed = true; break; }
+        uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(w.buffer.size() - carry, file_size - consumed));
+        uint32_t got = 0;
+        if (!native_io::read(h, w.buffer.data() + carry, want, got) || !got) { read_failed = true; break; }
         bool stopped = false;
         if (engine) {
             const size_t length = carry + got;
@@ -3291,8 +4132,7 @@ void scan_binary(const ScanShared& s, Worker& w, HANDLE h, uint64_t file_size, c
                 collect = initial;
                 consumed = 0;
                 carry = 0;
-                LARGE_INTEGER start{};
-                if (!SetFilePointerEx(h, start, nullptr, FILE_BEGIN)) { read_failed = true; break; }
+                if (!native_io::seek(h, 0)) { read_failed = true; break; }
                 open_stream();
                 continue;
             }
@@ -3450,7 +4290,7 @@ private:
     std::vector<Handle> pending_;  // guarded by mutex_
 };
 
-void scan_file(const ScanShared& s, Worker& w, HANDLE directory, std::wstring_view name, const std::wstring& full_path,
+void scan_file(const ScanShared& s, Worker& w, native_io::File directory, std::wstring_view name, const std::wstring& full_path,
                uint64_t listed_size) {
     const Request& r = s.r;
     Outcome& out = s.out;
@@ -3459,11 +4299,17 @@ void scan_file(const ScanShared& s, Worker& w, HANDLE directory, std::wstring_vi
     std::wstring_view shown(full_path);
     if (!s.relative_prefixes.empty()) {
         normalized = full_path;
+#if defined(_WIN32)
         std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+#endif
         for (const auto& prefix : s.relative_prefixes) {
             if (normalized.size() >= prefix.size() &&
+#if defined(__linux__)
+                normalized.compare(0, prefix.size(), prefix) == 0) {
+#else
                 CompareStringOrdinal(normalized.data(), static_cast<int>(prefix.size()),
                                      prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL) {
+#endif
                 shown = std::wstring_view(normalized).substr(prefix.size());
                 break;
             }
@@ -3485,21 +4331,23 @@ void scan_file(const ScanShared& s, Worker& w, HANDLE directory, std::wstring_vi
     if (remaining == 0) return;
     bool denied = false;
     PhaseTimer open_timer(phase(w.profile, &WorkerProfile::file_open));
-    NTSTATUS status = 0;
+    OpenStatus status = 0;
     Handle h(open_relative(directory, name, false, denied, &status));
     if (!h) {
+#if defined(__linux__)
+        if (w.index_snapshot && (status == ENOENT || status == ENOTDIR)) ++out.index_missing;
+#else
         constexpr NTSTATUS name_not_found = static_cast<NTSTATUS>(0xC0000034L);  // STATUS_OBJECT_NAME_NOT_FOUND
         constexpr NTSTATUS path_not_found = static_cast<NTSTATUS>(0xC000003AL);  // STATUS_OBJECT_PATH_NOT_FOUND
         if (w.index_snapshot && (status == name_not_found || status == path_not_found)) ++out.index_missing;
+#endif
         else ++out.errors;
         return;
     }
     // PERF: small text files are sized from the listing; read_text re-measures any that grew since.
     uint64_t file_size = listed_size;
     if (r.binary || listed_size > binary_probe_bytes) {
-        LARGE_INTEGER size{};
-        if (!GetFileSizeEx(h.h, &size) || size.QuadPart < 0) { ++out.errors; return; }
-        file_size = static_cast<uint64_t>(size.QuadPart);
+        if (!native_io::size(h.h, file_size)) { ++out.errors; return; }
     }
     open_timer.stop();
     if (w.profile) ++w.profile->files_opened;
@@ -3534,16 +4382,23 @@ struct Footer {
 
 // CONTRACT: text output stays silent on a complete search with results, like grep. Otherwise one or two short
 // lines say why the list is empty or may be incomplete, so an agent does not mistake it for a full answer.
-std::string render_footer(const Request& r, const Footer& f, const Json::Array& skipped) {
+std::string render_footer(const Request& r, const Footer& f, const Json::Array& skipped, bool grep_lines = false) {
     std::string out;
     const bool per_file_units = r.file_only || r.output == "files" || r.output == "files_without_match" ||
                                 r.output == "count";
     if (f.returned == 0) {
         out += r.file_only ? "No files matched." : "No matches.";
         if (!r.file_only) out += " Scanned " + grouped_number(f.files) + " files in " + std::to_string(f.elapsed_ms) + " ms.";
-        out += " Roots:";
-        for (const auto& root : f.roots) out += " " + root;
+        if (!grep_lines) {
+            out += " Roots:";
+            for (const auto& root : f.roots) out += " " + root;
+        }
         out += '\n';
+        // An empty list must not read as "the file does not exist" when the selection left files out.
+        if (r.file_only && !r.hidden)
+            out += r.hidden_files ? "Hidden files were included; hidden folders such as .git were not. hidden=true "
+                                    "searches those too.\n"
+                                  : "Hidden (dot) files and folders were not searched; hidden=true includes them.\n";
         if (f.show_selection)
             out += "Selection: " + grouped_number(f.seen) + " files seen, " + grouped_number(f.filtered) + " filtered, " +
                    grouped_number(f.ignored) + " ignored, " + grouped_number(f.hidden) + " hidden, " +
@@ -3560,12 +4415,15 @@ std::string render_footer(const Request& r, const Footer& f, const Json::Array& 
     out += "[status " + f.state + ": ";
     if (f.state == "limit")
         out += "stopped at max_results=" + std::to_string(r.max_results) + "; more " +
-               (per_file_units ? "files" : "matches") + " may exist. Narrow the search, raise max_results, or use max_results=0 for exhaustive results.]\n";
+               (per_file_units ? "files" : "matches") + " may exist. " +
+               (grep_lines ? "Narrow the query or raise its max_results.]\n"
+                           : "Narrow the search, raise max_results, or use max_results=0 for exhaustive results.]\n");
     else if (f.state == "per_file_limit")
         out += "some files have more than max_matches_per_file=" + std::to_string(r.max_per_file) +
                " matches; only the first are shown.]\n";
     else if (f.state == "output_limit")
-        out += "stopped at max_output_bytes=" + std::to_string(r.max_output) + "; more results may exist.]\n";
+        out += grep_lines ? "query byte budget reached. Narrow the query or reduce context_lines.]\n"
+                          : "stopped at max_output_bytes=" + std::to_string(r.max_output) + "; more results may exist.]\n";
     else if (f.state == "partial_files")
         out += grouped_number(f.errors) + " files unreadable, " + grouped_number(f.skipped_size) +
                " text files over max_file_bytes skipped.]\n";
@@ -3575,10 +4433,22 @@ std::string render_footer(const Request& r, const Footer& f, const Json::Array& 
     return out;
 }
 
-HANDLE open_root_directory(const std::wstring& path) {
+native_io::File open_root_directory(const std::wstring& path) {
+#if defined(__linux__)
+    const auto native = native_path(utf8(path));
+    int file;
+    do { file = ::open(native.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); }
+    while (file < 0 && errno == EINTR);
+    if (file < 0) return -1;
+    Handle opened(file);
+    struct stat info{};
+    if (fstat(file, &info) != 0 || (!S_ISDIR(info.st_mode) && !S_ISREG(info.st_mode))) return -1;
+    return std::exchange(opened.h, -1);
+#else
     return CreateFileW(absolute_long_path(fs::path(path)).c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+#endif
 }
 
 struct WalkRoot {
@@ -3614,26 +4484,27 @@ constexpr size_t file_batch_size = 8;
 // The default selection of a listed entry, shared by walks, index builds (which walk) and the live index, so an
 // indexed search and a walk agree on what exists. Links are never followed; dot-named and hidden entries are left out
 // unless a request asks for hidden ones. With binary_extension and ignored_path these are the whole rule.
-bool link_entry(DWORD attributes) { return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0; }
-bool hidden_entry(std::string_view name, DWORD attributes) {
-    return (!name.empty() && name.front() == '.') || (attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+bool link_entry(uint32_t attributes) { return (attributes & link_attribute) != 0; }
+bool hidden_entry(std::string_view name, uint32_t attributes) {
+    return (!name.empty() && name.front() == '.') || (attributes & hidden_attribute) != 0;
 }
 
 // CONTRACT: `directory` is the open parent handle and `name` the listed name; open the file with open_relative.
 //   listed_write_time is the listing's last-write time (FILETIME ticks), 0 when the caller has no listing.
-using FileVisitor = std::function<void(unsigned worker, HANDLE directory, std::wstring_view name, const std::wstring& path,
-                                       uint64_t listed_size, uint64_t listed_write_time)>;
+using FileVisitor = std::function<void(unsigned worker, native_io::File directory, std::wstring_view name, const std::wstring& path,
+                                       uint64_t listed_size, uint64_t listed_write_time,
+                                       uint64_t listed_change_time)>;
 
 // Where a walked entry stands relative to Request::scope.
 enum class ScopeMatch { outside, ancestor, target, inside };
 ScopeMatch scope_match(const Request& r, std::string_view relative, bool directory) {
     const std::string_view scope = r.scope;
     if (relative.size() == scope.size())
-        return directory != r.scope_file && equals_folded(relative, scope) ? ScopeMatch::target : ScopeMatch::outside;
+        return directory != r.scope_file && path_equals(relative, scope) ? ScopeMatch::target : ScopeMatch::outside;
     if (relative.size() < scope.size())
-        return directory && scope[relative.size()] == '/' && equals_folded(scope.substr(0, relative.size()), relative)
+        return directory && scope[relative.size()] == '/' && path_equals(scope.substr(0, relative.size()), relative)
                    ? ScopeMatch::ancestor : ScopeMatch::outside;
-    return !r.scope_file && relative[scope.size()] == '/' && equals_folded(relative.substr(0, scope.size()), scope)
+    return !r.scope_file && relative[scope.size()] == '/' && path_equals(relative.substr(0, scope.size()), scope)
                ? ScopeMatch::inside : ScopeMatch::outside;
 }
 
@@ -3659,7 +4530,7 @@ void visit_directory(const Request& r, const DirectoryTask& task, WalkBuffers& b
     for (auto& entry : b.entries) {
         if (control.stop.load()) return;
         if (const char* why = control.interrupted()) { finish(out, control, why); return; }
-        const bool is_directory = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool is_directory = (entry.attributes & directory_attribute) != 0;
         // Junctions and symlinks are reparse points; they are never followed.
         const bool link = link_entry(entry.attributes);
         const bool regular = !is_directory && !link;
@@ -3695,7 +4566,7 @@ void visit_directory(const Request& r, const DirectoryTask& task, WalkBuffers& b
                 continue;
             }
         }
-        const bool visible = r.hidden || !hidden_entry(b.name, entry.attributes);
+        const bool visible = r.hidden || (r.hidden_files && !is_directory) || !hidden_entry(b.name, entry.attributes);
         if (!visible && !named) {
             if (is_directory) ++out.directories_pruned;
             else ++out.files_hidden;
@@ -3709,18 +4580,22 @@ void visit_directory(const Request& r, const DirectoryTask& task, WalkBuffers& b
         if (is_directory) {
             if (!passes) { ++out.directories_pruned; continue; }
             bool denied = false;
-            NTSTATUS status = 0;
+            OpenStatus status = 0;
             PhaseTimer open_timer(phase(p, &WorkerProfile::dir_open));
-            HANDLE child = open_relative(task.handle->h, entry.name, true, denied, &status);
+            native_io::File child = open_relative(task.handle->h, entry.name, true, denied, &status);
             open_timer.stop();
-            if (child == INVALID_HANDLE_VALUE) {
+            if (child == native_io::invalid) {
                 // CONTRACT: access-denied subdirectories are skipped without an error, matching skip_permission_denied.
                 if (!denied) {
                     ++out.errors;
                     // A folder removed, being deleted, or replaced by a file since the listing is not a gap (as
                     // LiveIndex::reconcile and LiveIndex::directory treat it); the watcher reports that change.
+#if defined(__linux__)
+                    if (status != ENOENT && status != ENOTDIR && status != ESTALE)
+#else
                     if (status != static_cast<NTSTATUS>(0xC0000034L) && status != static_cast<NTSTATUS>(0xC000003AL) &&
                         status != static_cast<NTSTATUS>(0xC0000056L) && status != static_cast<NTSTATUS>(0xC0000103L))
+#endif
                         ++out.tree_gaps;
                 }
                 continue;
@@ -3882,7 +4757,12 @@ void walk(const Request& r, const std::vector<WalkRoot>& roots, unsigned worker_
                 if (const char* why = control.interrupted()) { finish(out, control, why); return; }
                 const int64_t file_started = p ? ticks() : 0;
                 on_file(index, batch.handle->h, entry.name, join_path(*batch.directory, entry.name), entry.size,
-                        entry.write_time);
+                        entry.write_time,
+#if defined(_WIN32)
+                        entry.change_time);
+#else
+                        0);
+#endif
                 if (p) {
                     const int64_t spent = ticks() - file_started;
                     p->file_total += spent;
@@ -4027,7 +4907,11 @@ Json::Object profile_json(const std::vector<WorkerProfile>& profiles, int64_t wa
 // flag never touch any of this.
 namespace {
 
+#if defined(_WIN32)
+constexpr char index_magic[8] = {'S', 'H', 'G', 'I', 'D', 'X', '4', '\0'};
+#else
 constexpr char index_magic[8] = {'S', 'H', 'G', 'I', 'D', 'X', '3', '\0'};
+#endif
 constexpr uint32_t dense_trigram = 0xffffffffu;  // IndexTrigram::count of a trigram held by most files
 constexpr uint32_t unindexed_file = 1;           // IndexFile::flags: contents unknown, always a candidate
 constexpr size_t index_segment = 1u << 20;       // trigram positions sorted per batch while indexing a file
@@ -4045,6 +4929,9 @@ struct IndexFile {
     uint32_t name, name_size;  // in the names blob: the '/'-separated path below the root
     uint64_t size;             // bytes when indexed
     uint64_t write_time;       // FILETIME of the last write when indexed
+#if defined(_WIN32)
+    uint64_t change_time;      // FILETIME of the last filesystem change when indexed
+#endif
     uint32_t flags, reserved;
 };
 struct IndexTrigram {
@@ -4073,21 +4960,34 @@ bool index_unfoldable(char c) {
 }
 
 bool index_widen(std::string_view s, std::wstring& out) {
+#if defined(__linux__)
+    try { out = unicode::wide(s); return true; }
+    catch (const std::runtime_error&) { out.clear(); return false; }
+#else
+
     out.clear();
     if (s.empty()) return true;
     const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (size <= 0) return false;
     out.resize(static_cast<size_t>(size));
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), size) == size;
+#endif
 }
 
 // '/'-separated UTF-8 path of `path` below the walk root path `root`, as visit_directory builds relative paths.
 bool index_relative(const std::wstring& path, const std::wstring& root, std::string& out) {
     size_t skip = root.size();
     if (path.size() <= skip) return false;
+#if defined(__linux__)
+    if (!inside(path, root)) return false;
+    if (path[skip] == L'/') ++skip;
+#else
     if (path[skip] == L'\\' || path[skip] == L'/') ++skip;
+#endif
     if (!try_utf8(std::wstring_view(path).substr(skip), out)) return false;
+#if defined(_WIN32)
     std::replace(out.begin(), out.end(), '\\', '/');
+#endif
     return true;
 }
 
@@ -4095,29 +4995,60 @@ bool index_relative(const std::wstring& path, const std::wstring& root, std::str
 // (which walks never enter). Empty when that root is unavailable.
 std::wstring index_file_path(const SearchContext& context, const std::wstring& root_final) {
     if (context.allowed_roots.empty()) return {};
+#if defined(__linux__)
+    Handle h;
+    try { auto root = posix_fs::open_directory(context.allowed_roots.front()); h = Handle(root.release()); }
+    catch (const std::runtime_error&) { return {}; }
+#else
     Handle h(CreateFileW(absolute_long_path(context.allowed_roots.front()).c_str(), FILE_READ_ATTRIBUTES,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                          FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+#endif
     if (!h) return {};
     std::wstring workspace;
     try { workspace = final_path(h.h); } catch (const std::runtime_error&) { return {}; }
     uint64_t hash = 1469598103934665603ull;  // FNV-1a; the root path inside the file settles collisions
+#if defined(__linux__)
+    for (unsigned char c : utf8(root_final)) {
+        hash ^= c;
+        hash *= 1099511628211ull;
+    }
+#else
     for (wchar_t c : root_final) {
         hash ^= static_cast<uint16_t>(std::towlower(c));
         hash *= 1099511628211ull;
     }
+#endif
     wchar_t name[32] = {};
+#if defined(__linux__)
+    std::swprintf(name, std::size(name), L"%016llx.idx", static_cast<unsigned long long>(hash));
+#else
     swprintf_s(name, L"%016llx.idx", static_cast<unsigned long long>(hash));
+#endif
     return join_path(join_path(join_path(workspace, cache_directory_name), L"index"), name);
 }
 
 std::string utc_text(uint64_t filetime) {
+#if defined(__linux__)
+    // 1601-01-01 to 1970-01-01, in the 100 ns ticks native_io::filetime_now() counts.
+    constexpr uint64_t epoch_difference = 116444736000000000ull;
+    if (filetime < epoch_difference) return "unknown time";
+    const std::time_t seconds = static_cast<std::time_t>((filetime - epoch_difference) / 10000000ull);
+    std::tm t{};
+    if (!gmtime_r(&seconds, &t)) return "unknown time";
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "%04u-%02u-%02u %02u:%02u UTC", static_cast<unsigned>(t.tm_year + 1900),
+                  static_cast<unsigned>(t.tm_mon + 1), static_cast<unsigned>(t.tm_mday),
+                  static_cast<unsigned>(t.tm_hour), static_cast<unsigned>(t.tm_min));
+    return text;
+#else
     FILETIME ft{static_cast<DWORD>(filetime), static_cast<DWORD>(filetime >> 32)};
     SYSTEMTIME st{};
     if (!FileTimeToSystemTime(&ft, &st)) return "unknown time";
     char text[32] = {};
     std::snprintf(text, sizeof(text), "%04u-%02u-%02u %02u:%02u UTC", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
     return text;
+#endif
 }
 
 // The distinct folded trigrams of one file with their masks, packed as key << 16 | loc << 8 | next and sorted.
@@ -4168,11 +5099,24 @@ enum class IndexRead { text, binary, unreadable };
 
 // Reads a file the way scan_text sees it: binary for files search skips as binary, unreadable for read failures and
 // files over max_bytes; for text, `text` is the scanned text, pointing into `raw` or `decoded`.
-IndexRead index_text(HANDLE h, uint64_t max_bytes, std::string& raw, std::optional<DecodedText>& decoded,
-                     std::string_view& text, uint64_t& size, uint64_t& write_time) {
+IndexRead index_text(native_io::File h, uint64_t max_bytes, std::string& raw, std::optional<DecodedText>& decoded,
+                     std::string_view& text, uint64_t& size, uint64_t& write_time, uint64_t& change_time) {
+#if defined(__linux__)
+    try {
+        const auto info = posix_fs::metadata(h);
+        size = info.size;
+        write_time = static_cast<uint64_t>(info.modified.tv_sec) * 1000000000 +
+            static_cast<uint64_t>(info.modified.tv_nsec);
+        change_time = 0;
+        raw = posix_fs::read_all(h, max_bytes);
+        if (!info.same_snapshot(posix_fs::metadata(h))) return IndexRead::unreadable;
+    } catch (const std::runtime_error&) { return IndexRead::unreadable; }
+#else
     FILE_BASIC_INFO basic{};
-    if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)))
-        write_time = static_cast<uint64_t>(basic.LastWriteTime.QuadPart);
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)))
+        return IndexRead::unreadable;
+    write_time = static_cast<uint64_t>(basic.LastWriteTime.QuadPart);
+    change_time = static_cast<uint64_t>(basic.ChangeTime.QuadPart);
     LARGE_INTEGER length{};
     if (!GetFileSizeEx(h, &length) || length.QuadPart < 0) return IndexRead::unreadable;
     size = static_cast<uint64_t>(length.QuadPart);
@@ -4185,6 +5129,14 @@ IndexRead index_text(HANDLE h, uint64_t max_bytes, std::string& raw, std::option
         if (!ReadFile(h, raw.data() + read, want, &got, nullptr) || got == 0) return IndexRead::unreadable;
         read += got;
     }
+    FILE_BASIC_INFO after{};
+    LARGE_INTEGER after_size{};
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &after, sizeof(after)) ||
+        !GetFileSizeEx(h, &after_size) || after_size.QuadPart != length.QuadPart ||
+        after.ChangeTime.QuadPart != basic.ChangeTime.QuadPart ||
+        after.LastWriteTime.QuadPart != basic.LastWriteTime.QuadPart)
+        return IndexRead::unreadable;
+#endif
     const auto byte = [&](size_t i) { return static_cast<unsigned char>(raw[i]); };
     const bool utf16 = raw.size() >= 2 && ((byte(0) == 0xff && byte(1) == 0xfe) || (byte(0) == 0xfe && byte(1) == 0xff));
     if (!utf16) {
@@ -4244,7 +5196,7 @@ public:
           buffers_(std::max(producers, 1u)) {}
     // Run files are deleted when their handles close.
     ~PostingSorter() = default;
-    HANDLE directory() const { return directory_.h; }
+    native_io::File directory() const { return directory_.h; }
     PostingSorter(const PostingSorter&) = delete;
     PostingSorter& operator=(const PostingSorter&) = delete;
 
@@ -4279,9 +5231,9 @@ public:
             run.at = 0;
             size_t filled = 0;
             while (filled < read_ahead) {
-                DWORD got = 0;
-                const auto want = static_cast<DWORD>(std::min<size_t>((read_ahead - filled) * sizeof(SpillPosting), 1u << 24));
-                if (!ReadFile(run.file.h, reinterpret_cast<char*>(run.memory.data() + filled), want, &got, nullptr))
+                uint32_t got = 0;
+                const auto want = static_cast<uint32_t>(std::min<size_t>((read_ahead - filled) * sizeof(SpillPosting), 1u << 24));
+                if (!native_io::read(run.file.h, reinterpret_cast<char*>(run.memory.data() + filled), want, got))
                     throw std::runtime_error("cannot read an index sort run");
                 if (got == 0) break;
                 if (got % sizeof(SpillPosting)) throw std::runtime_error("truncated index sort run");
@@ -4293,8 +5245,7 @@ public:
         for (auto& file : runs_) {
             Run run;
             run.file = std::move(file);
-            const LARGE_INTEGER start{};
-            if (!SetFilePointerEx(run.file.h, start, nullptr, FILE_BEGIN)) throw std::runtime_error("cannot read an index sort run");
+            if (!native_io::seek(run.file.h, 0)) throw std::runtime_error("cannot read an index sort run");
             refill(run);
             if (!run.memory.empty()) runs.push_back(std::move(run));
         }
@@ -4327,6 +5278,10 @@ public:
 private:
     void spill(std::vector<SpillPosting>& buffer) {
         std::sort(buffer.begin(), buffer.end(), spill_less);
+#if defined(__linux__)
+        auto temporary = posix_fs::temporary_file(directory_.h);
+        Handle file(temporary.release());
+#else
         // Process-wide: the sorters of several roots spill into the same index folder at once.
         static std::atomic<uint64_t> serial{0};
         const std::wstring name = L"sort-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -4335,12 +5290,13 @@ private:
         Handle file;
         if (!create_metadata_file(directory_.h, name, FILE_GENERIC_READ | FILE_GENERIC_WRITE, true, file))
             throw std::runtime_error("cannot create an index sort run");
+#endif
         const char* data = reinterpret_cast<const char*>(buffer.data());
         size_t left = buffer.size() * sizeof(SpillPosting);
         while (left) {
-            DWORD put = 0;
-            const auto want = static_cast<DWORD>(std::min<size_t>(left, 1u << 24));
-            if (!WriteFile(file.h, data, want, &put, nullptr) || put == 0)
+            uint32_t put = 0;
+            const auto want = static_cast<uint32_t>(std::min<size_t>(left, 1u << 24));
+            if (!native_io::write(file.h, data, want, put) || put == 0)
                 throw std::runtime_error("cannot write an index sort run (disk full?)");
             data += put;
             left -= put;
@@ -4361,7 +5317,7 @@ private:
 
 struct IndexEntry {
     std::string path;
-    uint64_t size = 0, write_time = 0;
+    uint64_t size = 0, write_time = 0, change_time = 0;
     uint32_t flags = 0;
 };
 
@@ -4369,16 +5325,31 @@ struct IndexEntry {
 class IndexWriter {
 public:
     // Creates `name` in the open index folder `directory`.
-    IndexWriter(HANDLE directory, const std::wstring& name) {
+    IndexWriter(native_io::File directory, const std::wstring& name) {
+#if defined(__linux__)
+        (void)name;
+        staged_ = std::make_unique<posix_fs::StagedFile>(directory);
+#else
         if (!create_metadata_file(directory, name, FILE_GENERIC_WRITE, false, file_))
             throw std::runtime_error("cannot create the index file");
+#endif
     }
     uint64_t position() const { return position_; }
-    HANDLE handle() const { return file_.h; }
+    native_io::File handle() const {
+#if defined(__linux__)
+        return staged_->file();
+#else
+        return file_.h;
+#endif
+    }
     // Deletes the file once its handle closes.
     void discard() {
+#if defined(__linux__)
+        staged_.reset();
+#else
         FILE_DISPOSITION_INFO info{TRUE};
         SetFileInformationByHandle(file_.h, FileDispositionInfo, &info, sizeof(info));
+#endif
     }
     void write(const void* data, size_t size) {
         buffer_.append(static_cast<const char*>(data), size);
@@ -4395,28 +5366,46 @@ public:
     }
     void rewrite_header(const IndexHeader& header) {
         flush();
-        LARGE_INTEGER start{};
-        if (!SetFilePointerEx(file_.h, start, nullptr, FILE_BEGIN)) throw std::runtime_error("cannot write the index file");
+        if (!native_io::seek(handle(), 0)) throw std::runtime_error("cannot write the index file");
         write_all(reinterpret_cast<const char*>(&header), sizeof(header));
     }
     // Makes the written bytes durable before the file is published by rename, as stage_write does for edits.
     void sync() {
         flush();
-        if (!FlushFileBuffers(file_.h)) throw std::runtime_error("cannot flush the index file");
+        if (!native_io::flush(handle())) throw std::runtime_error("cannot flush the index file");
     }
 
+#if defined(__linux__)
+    void publish(native_io::File directory, const std::wstring& name) {
+        const auto target = utf8(name);
+        std::optional<posix_fs::Identity> original;
+        struct stat data{};
+        if (fstatat(directory, target.c_str(), &data, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(data.st_mode)) throw std::runtime_error("index target is not a regular file");
+            original = posix_fs::Identity{data.st_dev, data.st_ino};
+        } else if (errno != ENOENT) throw std::runtime_error("cannot inspect index target before publishing");
+        const auto result = staged_->commit(target, original ? &*original : nullptr);
+        if (!result.recovery.empty()) index_log(true, "previous index retained as " + result.recovery);
+        if (!result.durability_error.empty())
+            index_log(true, "index published but directory flush failed: " + result.durability_error);
+    }
+#endif
 private:
     void write_all(const char* data, size_t size) {
         while (size) {
-            DWORD put = 0;
-            const auto want = static_cast<DWORD>(std::min<size_t>(size, 1u << 24));
-            if (!WriteFile(file_.h, data, want, &put, nullptr) || put == 0)
+            uint32_t put = 0;
+            const auto want = static_cast<uint32_t>(std::min<size_t>(size, 1u << 24));
+            if (!native_io::write(handle(), data, want, put) || put == 0)
                 throw std::runtime_error("cannot write the index file (disk full?)");
             data += put;
             size -= put;
         }
     }
+#if defined(__linux__)
+    std::unique_ptr<posix_fs::StagedFile> staged_;
+#else
     Handle file_;
+#endif
     std::string buffer_;
     uint64_t position_ = 0;
 };
@@ -4424,18 +5413,22 @@ private:
 // The workspace folder (with a trailing separator, so a drive root stays a folder) and the file name of the index
 // file `file` (index_file_path: <workspace>\.shgrep\index\<name>).
 std::wstring index_workspace(const std::wstring& file) {
+#if defined(__linux__)
+    return path_text(native_path(utf8(file)).parent_path().parent_path().parent_path());
+#else
     const size_t name_at = file.rfind(L'\\');
     const size_t index_at = file.rfind(L'\\', name_at - 1);
     return file.substr(0, file.rfind(L'\\', index_at - 1) + 1);
+#endif
 }
-std::wstring index_name(const std::wstring& file) { return file.substr(file.rfind(L'\\') + 1); }
+std::wstring index_name(const std::wstring& file) { return file.substr(file.rfind(native_separator) + 1); }
 
 // The index folder of the index file `file`, created (with a self-ignoring .shgrep) when missing and reached only
 // through handles (open_metadata_directory), so a junction at .shgrep or index never redirects the index's writes.
 Handle ensure_index_directory(const std::wstring& file) {
     Handle dir = open_metadata_directory(index_workspace(file), {cache_directory_name, L"index"}, true);
     if (!dir)
-        throw std::runtime_error("cannot open the index folder " + utf8(file.substr(0, file.rfind(L'\\'))) +
+        throw std::runtime_error("cannot open the index folder " + utf8(file.substr(0, file.rfind(native_separator))) +
                                  "; it cannot be created, or .shgrep or index is a link or junction, which shgrep "
                                  "never follows");
     return dir;
@@ -4445,7 +5438,15 @@ Handle ensure_index_directory(const std::wstring& file) {
 Handle open_index_file(const std::wstring& file) {
     const Handle dir = open_metadata_directory(index_workspace(file), {cache_directory_name, L"index"}, false);
     Handle out;
+#if defined(__linux__)
+    if (dir) {
+        try { auto opened = posix_fs::child_file(dir.h, utf8(index_name(file)), O_RDONLY);
+            out = Handle(opened.release()); }
+        catch (const std::runtime_error&) {}
+    }
+#else
     if (dir) open_metadata_entry(dir.h, index_name(file), FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, out);
+#endif
     return out;
 }
 
@@ -4454,19 +5455,28 @@ Handle open_index_file(const std::wstring& file) {
 // never stored. Returns the index's size in bytes.
 // COMPAT: a search may hold the current index mapped. Windows refuses to replace a mapped file but lets it be renamed
 // (readers open it with FILE_SHARE_DELETE), so the predecessor moves aside and is deleted once nothing maps it.
+// cancelled: checked while postings are written and once more before publishing; a cancelled build discards its
+//   temporary file and leaves the published index as it was (src-audit finding 74: Ctrl+C during this phase used to
+//   publish the new index and report success).
 uint64_t write_index_file(const std::wstring& target, const std::string& root_final, const std::vector<IndexEntry>& files,
-                          PostingSorter& sorter, const std::unordered_set<uint32_t>& dense) {
+                          PostingSorter& sorter, const std::unordered_set<uint32_t>& dense,
+                          const std::shared_ptr<std::atomic_bool>& cancelled = {}) {
+    const auto check_cancelled = [&] {
+        if (cancelled && cancelled->load()) throw std::runtime_error("index build cancelled; the previous index is unchanged");
+    };
     // The sorter's folder: every write below goes through its handle (open_metadata_directory).
-    const HANDLE dir = sorter.directory();
+    const native_io::File dir = sorter.directory();
     const std::wstring name = index_name(target);
+#if defined(__linux__)
+    IndexWriter out(dir, name);
+#else
     IndexWriter out(dir, name + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+#endif
     uint64_t total = 0;
     try {
         IndexHeader header{};
         std::memcpy(header.magic, index_magic, sizeof(index_magic));
-        FILETIME now{};
-        GetSystemTimeAsFileTime(&now);
-        header.built = static_cast<uint64_t>(now.dwHighDateTime) << 32 | now.dwLowDateTime;
+        header.built = native_io::filetime_now();
         header.files = static_cast<uint32_t>(files.size());
         out.write(&header, sizeof(header));
         header.root = out.position();
@@ -4478,6 +5488,9 @@ uint64_t write_index_file(const std::wstring& target, const std::string& root_fi
         for (const auto& f : files) {
             if (names + f.path.size() > 0xffffffffu) throw std::runtime_error("tree has too many paths to index");
             const IndexFile entry{static_cast<uint32_t>(names), static_cast<uint32_t>(f.path.size()), f.size, f.write_time,
+#if defined(_WIN32)
+                                  f.change_time,
+#endif
                                   f.flags, 0};
             out.write(&entry, sizeof(entry));
             names += f.path.size();
@@ -4491,6 +5504,7 @@ uint64_t write_index_file(const std::wstring& target, const std::string& root_fi
         std::vector<IndexTrigram> table;
         std::string encoded;
         sorter.merge([&](uint32_t key, const std::vector<SpillPosting>& list) {
+            if ((table.size() & 4095) == 0) check_cancelled();
             // A trigram held by more than half of the files rules out too little to pay for its postings.
             if (dense.count(key) || (file_count >= 16 && list.size() > file_count / 2)) {
                 table.push_back({key, dense_trigram, 0});
@@ -4525,19 +5539,31 @@ uint64_t write_index_file(const std::wstring& target, const std::string& root_fi
         total = out.position();
         out.rewrite_header(header);
         out.sync();
+        check_cancelled();
     } catch (...) {
         out.discard();
         throw;
     }
+#if defined(__linux__)
+    out.publish(dir, name);
+#else
     if (!rename_metadata_entry(out.handle(), dir, name, true)) {
         const std::wstring aside = name + L".old." + std::to_wstring(GetCurrentProcessId()) + L"." +
                                    std::to_wstring(GetTickCount64());
         Handle current;
+        bool moved_aside = false;
         if (!open_metadata_entry(dir, name, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  current) ||
-            !rename_metadata_entry(current.h, dir, aside, false) || !rename_metadata_entry(out.handle(), dir, name, true)) {
+            !(moved_aside = rename_metadata_entry(current.h, dir, aside, false)) ||
+            !rename_metadata_entry(out.handle(), dir, name, true)) {
+            // The predecessor moved aside but the new index could not take its name: put the predecessor back, so the
+            //   index path is never left empty (src-audit finding 75).
+            const bool restored = !moved_aside || rename_metadata_entry(current.h, dir, name, false);
             out.discard();
-            throw std::runtime_error("cannot publish the index file");
+            throw std::runtime_error(restored ? "cannot publish the index file; the previous index is unchanged"
+                                              : "cannot publish the index file, and the previous index could not be "
+                                                "moved back; it is beside it with an .old. suffix, so searches walk until "
+                                                "the next build");
         }
     }
     // Earlier generations that no search maps any more; a mapped one refuses deletion and waits for a later pass.
@@ -4550,6 +5576,7 @@ uint64_t write_index_file(const std::wstring& target, const std::string& root_fi
                 CompareStringOrdinal(entry.name.data(), static_cast<int>(old.size()), old.data(),
                                      static_cast<int>(old.size()), TRUE) == CSTR_EQUAL)
                 delete_metadata_entry(dir, entry.name);
+#endif
     return total;
 }
 
@@ -4567,6 +5594,18 @@ struct IndexTooLarge : std::runtime_error {
 // fits large monorepos but stops a build that has wandered into a whole disk or user folder.
 uint64_t index_max_files() {
     constexpr uint64_t fallback = 500000;
+#if defined(__linux__)
+    const char* configured = std::getenv("SHGREP_INDEX_MAX_FILES");
+    if (!configured) return fallback;
+    const std::string_view digits(configured);
+    if (digits.empty() || digits.size() >= 20) return fallback;
+    uint64_t n = 0;
+    for (const char c : digits) {
+        if (c < '0' || c > '9') return fallback;
+        n = n * 10 + static_cast<uint64_t>(c - '0');
+    }
+    return n;
+#else
     wchar_t value[20] = {};
     const DWORD length = GetEnvironmentVariableW(L"SHGREP_INDEX_MAX_FILES", value, 20);
     if (length == 0 || length >= 20) return fallback;
@@ -4576,6 +5615,7 @@ uint64_t index_max_files() {
         n = n * 10 + static_cast<uint64_t>(value[i] - L'0');
     }
     return n;
+#endif
 }
 
 // Walks `root` with search's default selection (.gitignore/.ignore honored, hidden files and binary extensions
@@ -4599,7 +5639,7 @@ TreeIndex index_tree(const SearchContext& context, const WalkRoot& root, Posting
     std::atomic<uint64_t> unreadable{0};
     std::atomic_bool too_many{false};
     walk(r, {root}, worker_count, control, out,
-         [&](unsigned index, HANDLE directory, std::wstring_view name, const std::wstring& path, uint64_t listed, uint64_t) {
+         [&](unsigned index, native_io::File directory, std::wstring_view name, const std::wstring& path, uint64_t listed, uint64_t, uint64_t) {
              TreeWorker& w = *workers[index];
              std::string name_utf8;
              if (!try_utf8(name, name_utf8) || binary_extension(name_utf8)) return;
@@ -4616,7 +5656,7 @@ TreeIndex index_tree(const SearchContext& context, const WalkRoot& root, Posting
              std::optional<DecodedText> decoded;
              std::string_view contents;
              const IndexRead kind = h ? index_text(h.h, std::min<uint64_t>(r.max_file_bytes, whole_text_bytes), w.raw, decoded, contents, entry.size,
-                                                   entry.write_time)
+                                                   entry.write_time, entry.change_time)
                                       : IndexRead::unreadable;
              const uint32_t id = next_id.fetch_add(1);
              if (kind == IndexRead::unreadable) {
@@ -4650,7 +5690,11 @@ TreeIndex index_tree(const SearchContext& context, const WalkRoot& root, Posting
 }
 
 unsigned index_workers() {
+#if defined(__linux__)
+    const unsigned processors = std::thread::hardware_concurrency();
+#else
     const DWORD processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#endif
     return processors == 0 ? 1u : static_cast<unsigned>(processors);
 }
 
@@ -4659,10 +5703,9 @@ Json build_index(const SearchContext& context, const std::shared_ptr<std::atomic
     std::string text;
     for (const auto& allowed : context.allowed_roots) {
         const auto started = Clock::now();
-        Handle root(CreateFileW(absolute_long_path(allowed).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
-        if (!root) throw std::runtime_error("configured root unavailable: " + utf8(allowed.wstring()));
-        const WalkRoot walk_root{fs::absolute(allowed).lexically_normal().wstring(), final_path(root.h)};
+        Handle root(open_root_directory(path_text(allowed)));
+        if (!root) throw std::runtime_error("configured root unavailable: " + utf8(path_text(allowed)));
+        const WalkRoot walk_root{path_text(fs::absolute(allowed).lexically_normal()), final_path(root.h)};
         std::string root_final;
         if (!try_utf8(walk_root.final, root_final)) throw std::runtime_error("root path is not valid Unicode");
         const std::wstring file = index_file_path(context, walk_root.final);
@@ -4670,7 +5713,7 @@ Json build_index(const SearchContext& context, const std::shared_ptr<std::atomic
         const unsigned workers = index_workers();
         PostingSorter sorter(ensure_index_directory(file), index_sort_budget, workers);
         const TreeIndex tree = index_tree(context, walk_root, sorter, workers, cancelled);
-        const uint64_t index_bytes = write_index_file(file, root_final, tree.files, sorter, {});
+        const uint64_t index_bytes = write_index_file(file, root_final, tree.files, sorter, {}, cancelled);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
         std::string file_utf8;
         try_utf8(file, file_utf8);
@@ -4686,8 +5729,18 @@ Json build_index(const SearchContext& context, const std::shared_ptr<std::atomic
 // One index file mapped read-only.
 class IndexView {
 public:
-    IndexView(const std::wstring& file, const std::wstring& root_final) {
-        file_ = open_index_file(file);
+    IndexView(const std::wstring& file, const std::wstring& root_final)
+        : IndexView(open_index_file(file), root_final) {}
+
+    IndexView(Handle file, const std::wstring& root_final) : file_(std::move(file)) {
+#if defined(__linux__)
+        if (!file_) return;
+        try { image_ = posix_fs::read_all(file_.h, SIZE_MAX); }
+        catch (const std::runtime_error&) { return; }
+        if (image_.size() < sizeof(IndexHeader)) return;
+        size_ = image_.size();
+        base_.reset(image_.data());
+#else
         LARGE_INTEGER length{};
         if (!file_ || !GetFileSizeEx(file_.h, &length) || length.QuadPart < static_cast<LONGLONG>(sizeof(IndexHeader)))
             return;
@@ -4696,10 +5749,21 @@ public:
         section_ = Handle(section);
         base_.reset(static_cast<const char*>(MapViewOfFile(section_.h, FILE_MAP_READ, 0, 0, 0)));
         size_ = static_cast<uint64_t>(length.QuadPart);
+#endif
         if (!base_ || !validate(root_final)) unmap();
     }
     ~IndexView() = default;
     IndexView(const IndexView&) = delete;
+
+    const std::unordered_map<std::string_view, uint32_t>& path_ids() const {
+        std::call_once(path_ids_once_, [&] {
+            std::unordered_map<std::string_view, uint32_t> ids;
+            ids.reserve(files());
+            for (uint32_t id = 0; id < files(); ++id) ids.emplace(path(id), id);
+            path_ids_ = std::move(ids);
+        });
+        return path_ids_;
+    }
     IndexView& operator=(const IndexView&) = delete;
     explicit operator bool() const { return base_ != nullptr; }
 
@@ -4711,6 +5775,14 @@ public:
     }
     uint64_t file_size(uint32_t id) const { return file_table()[id].size; }
     uint64_t write_time(uint32_t id) const { return file_table()[id].write_time; }
+    uint64_t change_time(uint32_t id) const {
+#if defined(_WIN32)
+        return file_table()[id].change_time;
+#else
+        (void)id;
+        return 0;
+#endif
+    }
     uint32_t flags(uint32_t id) const { return file_table()[id].flags; }
     uint32_t trigram_count() const { return header_.trigrams; }
     const IndexTrigram& trigram_at(uint32_t i) const { return trigram_table()[i]; }
@@ -4765,7 +5837,10 @@ private:
             const IndexFile& f = file_table()[i];
             if (uint64_t{f.name} + f.name_size > header_.names_size) return false;
             const std::string_view name(base_.get() + header_.names + f.name, f.name_size);
-            if (name.empty() || !valid_utf8(name) || name.find_first_of("\\:") != std::string_view::npos ||
+            if (name.empty() || !valid_utf8(name) ||
+#if defined(_WIN32)
+                name.find_first_of("\\:") != std::string_view::npos ||
+#endif
                 name.find('\0') != std::string_view::npos) return false;
             for (size_t start = 0;;) {
                 const size_t slash = name.find('/', start);
@@ -4790,18 +5865,70 @@ private:
     }
     void unmap() {
         base_.reset();
+#if defined(__linux__)
+        std::string().swap(image_);
+#else
         section_.close();
+#endif
     }
 
     struct ViewDeleter {
-        void operator()(const char* value) const noexcept { UnmapViewOfFile(value); }
+        void operator()(const char* value) const noexcept {
+#if defined(__linux__)
+            (void)value;  // image_ owns the immutable read snapshot.
+#else
+            UnmapViewOfFile(value);
+#endif
+        }
     };
     // Reverse destruction keeps the section and file alive until the view is unmapped.
     Handle file_, section_;
+#if defined(__linux__)
+    // A normal Linux file mapping can SIGBUS after an external truncate.
+    // Read a checked private snapshot instead of exposing mutable workspace pages.
+    std::string image_;
+#endif
     std::unique_ptr<const char, ViewDeleter> base_;
     uint64_t size_ = 0;
     IndexHeader header_{};
+    mutable std::once_flag path_ids_once_;
+    mutable std::unordered_map<std::string_view, uint32_t> path_ids_;
 };
+
+std::shared_ptr<IndexView> snapshot_index(const std::wstring& file, const std::wstring& root) {
+#if defined(_WIN32)
+    auto opened = open_index_file(file);
+    if (!opened) return {};
+    FILE_ID_INFO id{};
+    if (!file_object_id(opened.h, id)) return std::make_shared<IndexView>(std::move(opened), root);
+    struct Entry {
+        std::wstring file, root;
+        FILE_ID_INFO id;
+        std::shared_ptr<IndexView> view;
+    };
+    static std::mutex mutex;
+    static std::list<Entry> cache;
+    {
+        std::lock_guard lock(mutex);
+        for (auto it = cache.begin(); it != cache.end(); ++it) {
+            if (it->file != file || it->root != root || !same_file_id(it->id, id)) continue;
+            auto found = it->view;
+            cache.splice(cache.begin(), cache, it);
+            return found;
+        }
+    }
+    auto view = std::make_shared<IndexView>(std::move(opened), root);
+    if (*view) {
+        std::lock_guard lock(mutex);
+        cache.remove_if([&](const auto& entry) { return entry.file == file && entry.root == root; });
+        cache.push_front({file, root, id, view});
+        if (cache.size() > 4) cache.pop_back();
+    }
+    return view;
+#else
+    return std::make_shared<IndexView>(file, root);
+#endif
+}
 
 // A conservative trigram query: every match of the pattern satisfies the node. all constrains nothing; literal
 // requires its text; and/or combine children.
@@ -5323,11 +6450,11 @@ bool index_path_passes(const Request& r, std::string_view relative, std::string_
 // SAFETY: each component is opened by name relative to its parent's handle with FILE_OPEN_REPARSE_POINT, as the
 // walk does, so a junction or symlink below the root is opened as itself and nothing below it resolves.
 struct DirCursor {
-    NTSTATUS last_status = 0;
+    OpenStatus last_status = 0;
     std::vector<std::string> parts;
     std::vector<Handle> handles;  // handles[i] is the directory parts[0..i]
     std::wstring wide;
-    HANDLE open(HANDLE root, std::string_view directory) {
+    native_io::File open(native_io::File root, std::string_view directory) {
         size_t depth = 0, start = 0;
         bool matching = true;
         while (!directory.empty() && start <= directory.size()) {
@@ -5344,14 +6471,18 @@ struct DirCursor {
                 handles.resize(depth);
                 matching = false;
             }
-            const HANDLE parent = handles.empty() ? root : handles.back().h;
+            const native_io::File parent = handles.empty() ? root : handles.back().h;
             bool denied = false;
             if (!index_widen(part, wide)) {
-                last_status = static_cast<NTSTATUS>(0xC0000033L);
-                return INVALID_HANDLE_VALUE;
+#if defined(__linux__)
+                last_status = EILSEQ;
+#else
+                last_status = static_cast<OpenStatus>(0xC0000033L);
+#endif
+                return native_io::invalid;
             }
             Handle child(open_relative(parent, wide, true, denied, &last_status));
-            if (!child) return INVALID_HANDLE_VALUE;
+            if (!child) return native_io::invalid;
             parts.emplace_back(part);
             handles.push_back(std::move(child));
             ++depth;
@@ -5388,7 +6519,7 @@ struct DirCursor {
 void scan_index(const Request& r, const IndexUse& use, unsigned worker_count, Control& control, Outcome& out,
                 const FileVisitor& on_file) {
     if (!use.handle || !*use.handle) throw std::runtime_error("indexed search has no validated root handle");
-    const HANDLE root = use.handle->h;
+    const native_io::File root = use.handle->h;
     std::atomic<size_t> next{0};
     constexpr size_t chunk = 16;  // consecutive candidates share directories, so a worker takes them in runs
     auto run = [&](unsigned worker) {
@@ -5407,16 +6538,22 @@ void scan_index(const Request& r, const IndexUse& use, unsigned worker_count, Co
                 const std::string_view name = slash == std::string_view::npos ? path : path.substr(slash + 1);
                 ++out.regular_seen;
                 if (!index_path_passes(r, path, name)) { ++out.files_filtered; continue; }
-                const HANDLE dir = cursor.open(root, directory);
-                if (dir == INVALID_HANDLE_VALUE) { ++out.index_missing; continue; }
+                const native_io::File dir = cursor.open(root, directory);
+                if (dir == native_io::invalid) { ++out.index_missing; continue; }
                 if (!index_widen(path, relative)) { ++out.errors; continue; }
+#if defined(_WIN32)
                 std::replace(relative.begin(), relative.end(), L'/', L'\\');
+#endif
                 full = join_path(use.root, relative);
+#if defined(__linux__)
+                const size_t cut = relative.rfind(L'/');
+#else
                 const size_t cut = relative.rfind(L'\\');
+#endif
                 const std::wstring_view wide_name = cut == std::wstring::npos ? std::wstring_view(relative)
                                                                                : std::wstring_view(relative).substr(cut + 1);
                 try {
-                    on_file(worker, dir, wide_name, full, use.candidates[i].size, 0);
+                    on_file(worker, dir, wide_name, full, use.candidates[i].size, 0, 0);
                 } catch (...) {
                     fail(out, control, std::current_exception());
                     return;
@@ -5432,6 +6569,7 @@ void scan_index(const Request& r, const IndexUse& use, unsigned worker_count, Co
 // Opens a file or directory below `parent` by its single name without following a link, with its basic and
 // standard information. `access` FILE_READ_ATTRIBUTES | SYNCHRONIZE only reads attributes, which no sharing mode
 // refuses.
+#if defined(_WIN32)
 HANDLE open_entry(HANDLE parent, std::wstring_view name, FILE_BASIC_INFO& basic, FILE_STANDARD_INFO& standard,
                   NTSTATUS& status, ACCESS_MASK access = FILE_GENERIC_READ) {
     constexpr ULONG file_open = 0x00000001;           // FILE_OPEN
@@ -5457,10 +6595,11 @@ HANDLE open_entry(HANDLE parent, std::wstring_view name, FILE_BASIC_INFO& basic,
     }
     return handle;
 }
+#endif
 
 // One overlay entry of a live index: a file changed or removed since the base index was written.
 struct OverlayFile {
-    uint64_t size = 0, write_time = 0, seq = 0;
+    uint64_t size = 0, write_time = 0, change_time = 0, seq = 0;
     uint32_t flags = 0;
     bool removed = false;
     std::vector<uint64_t> grams;  // TrigramSet::grams
@@ -5481,6 +6620,28 @@ public:
         : context_(std::move(context)), root_(std::move(root)), file_(std::move(file)), root_final_(std::move(root_final)) {}
 
     void start() {
+#if defined(__linux__)
+        root_handle_ = Handle(open_root_directory(root_.path));
+        note_root_id();
+        std::shared_ptr<DirectoryWatch> watcher;
+        try {
+            if (root_handle_) watcher = std::make_shared<DirectoryWatch>(native_path(utf8(root_.path)), true, root_handle_.h);
+        } catch (const std::exception& error) { reason_ = std::string("the watcher cannot be created: ") + error.what(); }
+        bool watching = false;
+        {
+            std::lock_guard lock(watch_mutex_);
+            native_watch_ = watcher;
+            watching = watching_ = native_watch_ && !native_watch_->failed();
+            if (!watching) {
+                failed_ = true;
+                if (reason_.empty()) reason_ = "the root cannot be watched";
+                state_ = reason_;
+            }
+        }
+        if (watching) std::thread([this, watcher] { watch_loop(watcher); }).detach();
+        std::thread([this] { apply_loop(); }).detach();
+#else
+
         cookie_directory(root_.path);  // created before the watch starts
         root_handle_ = Handle(open_root_directory(root_.path));
         note_root_id();
@@ -5507,7 +6668,8 @@ public:
         // A root that cannot be watched yet is retried by the applier's recovery; searches walk meanwhile.
         if (watching) std::thread([this] { watch_loop(); }).detach();
         std::thread([this] { apply_loop(); }).detach();
-    }
+    #endif
+}
 
     const std::wstring& final_path_text() const { return root_.final; }
 
@@ -5516,18 +6678,45 @@ public:
     // because it is still building or this request needs a walk.
     std::optional<IndexUse> serve(const Request& r, const Control& control, std::string& why, bool& trouble) {
         trouble = false;
-        if (!catch_up(control.deadline, why, trouble)) return std::nullopt;
         const auto plans = plan_patterns(r);
+        // These plans always need a walk, regardless of the current index contents.
+        if (std::any_of(plans.begin(), plans.end(), [](const PatternPlan& plan) {
+                return plan.node.kind == QueryNode::all ||
+                    (plan.node.kind == QueryNode::literal && plan.node.text.size() < 3);
+            })) {
+            why = "a pattern has no literal text of 3+ bytes to look up";
+            return std::nullopt;
+        }
+        const uint64_t global_revision = global_ignore_revision();
+        {
+            std::lock_guard lock(watch_mutex_);
+            if (global_revision != ignore_revision_ && !rescanning_) {
+                rescan_ = true;
+                watch_cv_.notify_all();
+            }
+        }
+        if (!catch_up(control, why, trouble)) return std::nullopt;
         // A path request searches the folder r.scope below this root.
         const std::string_view scope = r.scope;
         const auto below = [&](std::string_view path) {
             return scope.empty() || (path.size() > scope.size() && path[scope.size()] == '/' &&
-                                     equals_folded(path.substr(0, scope.size()), scope));
+                                     path_equals(path.substr(0, scope.size()), scope));
         };
         sync::SharedLockGuard lock(data_);
         if (!scope.empty()) {
             bool held = false;
+#if defined(_WIN32)
+            const std::wstring prefix = path_wide(scope) + L'/';
+            auto it = std::lower_bound(ordered_paths_.begin(), ordered_paths_.end(), prefix,
+                [](const auto& entry, const std::wstring& key) { return compare_index_paths(entry.first, key) == CSTR_LESS_THAN; });
+            while (it != ordered_paths_.end() && it->first.size() >= prefix.size() &&
+                   compare_index_paths(std::wstring_view(it->first).substr(0, prefix.size()), prefix) == CSTR_EQUAL) {
+                if (!dead_[it->second] && below(base_->path(it->second))) { held = true; break; }
+                ++it;
+            }
+#else
             for (uint32_t id = 0; id < base_->files() && !held; ++id) held = !dead_[id] && below(base_->path(id));
+#endif
             for (auto it = overlay_.begin(); it != overlay_.end() && !held; ++it) held = !it->second.removed && below(it->first);
             if (!held) {
                 why = "the index holds no file below " + r.scope;
@@ -5557,24 +6746,73 @@ public:
 
     // True when `root` (a request's validated root handle) is the folder this index reads. A root replaced by another
     // folder or a junction since the index opened it is not; that request walks its own handle instead.
-    bool serves_root(HANDLE root) {
+    bool serves_root(native_io::File root) {
+#if defined(__linux__)
+        if (root < 0) return false;
+        try {
+            const auto info = posix_fs::metadata(root);
+            std::lock_guard lock(watch_mutex_);
+            return root_id_known_ && info.directory() && info.identity == root_id_;
+        } catch (const std::runtime_error&) { return false; }
+#else
+
         FILE_ID_INFO id{};
         if (!root || root == INVALID_HANDLE_VALUE || !file_object_id(root, id)) return false;
         std::lock_guard lock(watch_mutex_);
         return root_id_known_ && same_file_id(id, root_id_);
-    }
+    #endif
+}
 
 private:
+#if defined(_WIN32)
     static constexpr DWORD watch_filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
                                           FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
                                           FILE_NOTIFY_CHANGE_ATTRIBUTES;
+#endif
     static constexpr size_t max_pending = 100000;  // more changed paths than this are cheaper to reconcile
 
     // Waits, at most until the deadline and never more than 2 s, until the watcher has reported a fresh sync cookie
     // and every change reported before it is applied, so the search sees every change made before it started,
     // including this server's own edits. False, with `why`, while the index is building, reconciling or down, or when
     // the cookie is not reported in time, so the search walks instead.
-    bool catch_up(Clock::time_point deadline, std::string& why, bool& trouble) {
+    bool catch_up(const Control& control, std::string& why, bool& trouble) {
+        auto deadline = control.deadline;
+        if (const char* status = control.interrupted()) { why = status; return false; }
+#if defined(__linux__)
+        std::shared_ptr<DirectoryWatch> watcher;
+        {
+            std::lock_guard lock(watch_mutex_);
+            if (off_ || !ready_ || failed_ || rescanning_) {
+                why = state_;
+                trouble = !off_ && failed_;
+                return false;
+            }
+            watcher = native_watch_;
+        }
+        if (!watcher) { why = "the root has no watcher"; trouble = true; return false; }
+        deadline = std::min(deadline, Clock::now() + std::chrono::seconds(2));
+        const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+        if (wait.count() <= 0) { why = "the sync deadline expired"; trouble = false; return false; }
+        const auto synced = watcher->sync(wait);
+        std::unique_lock lock(watch_mutex_);
+        if (native_watch_ != watcher) { why = "the watcher was replaced"; trouble = false; return false; }
+        // take() and transfer are under watch_mutex_: another drainer cannot
+        // hold changes outside pending_ while this request declares it current.
+        drain_watch(watcher);
+        watch_cv_.notify_all();
+        const bool current = synced == DirectoryWatch::Sync::confirmed &&
+            watch_cv_.wait_until(lock, deadline, [&] {
+                return off_ || failed_ || rescanning_ || native_watch_ != watcher ||
+                    (pending_.empty() && !rescan_ && !busy_);
+            }) && !off_ && !failed_ && !rescanning_ && native_watch_ == watcher;
+        if (!current) {
+            why = synced == DirectoryWatch::Sync::no_cookie ? "the sync cookie cannot be created" :
+                failed_ || rescanning_ || off_ ? state_ : "the watcher did not finish applying changes in time";
+            trouble = synced == DirectoryWatch::Sync::no_cookie || failed_;
+        }
+        return current;
+#else
+
         const std::wstring cookie = sync_cookie_name();
         std::string key;
         try_utf8(cookie, key);
@@ -5598,10 +6836,15 @@ private:
         bool current = false;
         if (touched) {
             deadline = std::min(deadline, Clock::now() + std::chrono::seconds(2));
-            current = watch_cv_.wait_until(lock, deadline, [&] {
-                          return failed_ || rescanning_ ||
-                                 (cookies_.at(key) && pending_.empty() && !rescan_ && !busy_);
-                      }) && !failed_ && !rescanning_;
+            while (!failed_ && !rescanning_ && !control.cancelled->load()) {
+                if (cookies_.at(key) && pending_.empty() && !rescan_ && !busy_) {
+                    current = true;
+                    break;
+                }
+                const auto now = Clock::now();
+                if (now >= deadline) break;
+                watch_cv_.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(10)));
+            }
         }
         cookies_.erase(key);
         if (!current) {
@@ -5609,12 +6852,49 @@ private:
                   : failed_ || rescanning_ ? state_
                                            : "the watcher did not report the sync cookie in time";
             trouble = !touched || failed_;
+            if (control.cancelled->load()) { why = "cancelled"; trouble = false; }
         }
         return current;
-    }
+    #endif
+}
 
     // CONTRACT: watch_mutex_ held.
-    bool issue_read() {
+    #if defined(__linux__)
+    // CONTRACT: watch_mutex_ held across take() and transfer into pending_.
+    void drain_watch(const std::shared_ptr<DirectoryWatch>& watcher) {
+        std::vector<fs::path> changed;
+        bool reload = false;
+        watcher->take(changed, reload);
+        if (reload) rescan_ = true;
+        if (watcher->failed()) {
+            failed_ = true;
+            watching_ = false;
+            state_ = reason_ = "the watcher stopped (root deleted, renamed, or events lost)";
+        }
+        const auto root = fs::absolute(native_path(utf8(root_.path))).lexically_normal();
+        for (const auto& path : changed) {
+            const auto local = path.lexically_relative(root);
+            if (local.empty() || local.is_absolute() || *local.begin() == "..") { rescan_ = true; continue; }
+            const auto relative = local.generic_string();
+            if (relative == ".") { rescan_ = true; continue; }
+            if (!valid_utf8(relative) || relative.find('\0') != std::string::npos) { rescan_ = true; continue; }
+            if (relative == ".shgrep" || relative.starts_with(".shgrep/")) continue;
+            const size_t slash = relative.rfind('/');
+            const std::string_view leaf = slash == std::string::npos ? std::string_view(relative) :
+                std::string_view(relative).substr(slash + 1);
+            constexpr std::string_view exclude = ".git/info/exclude";
+            const bool git_exclude = relative.size() >= exclude.size() && relative.ends_with(exclude) &&
+                (relative.size() == exclude.size() || relative[relative.size() - exclude.size() - 1] == '/');
+            if (leaf == ".gitignore" || leaf == ".ignore" || leaf == ".shignore" ||
+                leaf == ".git" || relative == ".git/info" || git_exclude) rescan_ = true;
+            pending_.insert(relative);
+            if (pending_.size() > max_pending) { pending_.clear(); rescan_ = true; break; }
+        }
+    }
+#endif
+
+#if defined(_WIN32)
+bool issue_read() {
         overlapped_ = OVERLAPPED{};
         overlapped_.hEvent = event_;
         ResetEvent(event_);
@@ -5628,8 +6908,33 @@ private:
         notify_.assign((64 * 1024) / sizeof(uint64_t), 0);
         return read();
     }
+#endif
 
-    void watch_loop() {
+    #if defined(__linux__)
+    void watch_loop(std::shared_ptr<DirectoryWatch> watcher) {
+        if (!watcher) return;
+        for (;;) {
+            bool stopped = false;
+            std::string reason;
+            {
+                std::unique_lock lock(watch_mutex_);
+                if (native_watch_ != watcher) return;
+                if (off_) { watching_ = false; return; }
+                drain_watch(watcher);
+                stopped = failed_ && watcher->failed();
+                if (stopped) { watching_ = false; reason = reason_; }
+            }
+            watch_cv_.notify_all();
+            if (stopped) {
+                index_log(true, "index down: " + reason + "; searches walk the workspace until it recovers");
+                return;
+            }
+            std::unique_lock lock(watch_mutex_);
+            watch_cv_.wait_for(lock, std::chrono::milliseconds(20), [&] { return off_ || native_watch_ != watcher; });
+        }
+    }
+#else
+void watch_loop() {
         for (;;) {
             DWORD got = 0;
             const bool ok = GetOverlappedResult(watch_.h, &overlapped_, &got, TRUE) != 0;
@@ -5673,9 +6978,11 @@ private:
             }
         }
     }
+#endif
 
     // CONTRACT: watch_mutex_ held.
-    void parse(DWORD bytes) {
+    #if defined(_WIN32)
+void parse(DWORD bytes) {
         const auto* at = reinterpret_cast<const unsigned char*>(notify_.data());
         const auto* end = at + bytes;
         std::string relative;
@@ -5712,6 +7019,7 @@ private:
             at += info->NextEntryOffset;
         }
     }
+#endif
 
     void apply_loop() {
         std::chrono::seconds delay(1);
@@ -5740,7 +7048,12 @@ private:
             bool fresh = false;
             if (!built) {
                 try {
+                    const uint64_t global_revision = global_ignore_revision();
                     fresh = load_or_build();
+                    if (fresh) {
+                        std::lock_guard lock(watch_mutex_);
+                        ignore_revision_ = global_revision;
+                    }
                     built = true;
                 } catch (const IndexTooLarge& e) {
                     turn_off(std::string("live index off: the workspace holds ") + e.what() +
@@ -5799,8 +7112,14 @@ private:
                 // SAFETY: a folder can be replaced between batches without an event this batch names; handles
                 // cached by the previous batch are not trusted, so each batch reopens its folders by path.
                 cursor_.forget({});
-                if (rescan) reconcile("");
-                else for (const auto& path : batch) apply_path(path);
+                if (rescan) {
+                    const uint64_t global_revision = global_ignore_revision();
+                    reconcile("");
+                    const bool changed = global_ignore_revision() != global_revision;
+                    std::lock_guard lock(watch_mutex_);
+                    ignore_revision_ = global_revision;
+                    rescan_ = rescan_ || changed;
+                } else for (const auto& path : batch) apply_path(path);
             } catch (const std::exception& e) {
                 fail(std::string("index update failed: ") + e.what());
                 return;  // Searches walk instead of trusting a partially updated index until the recovery reconciles it.
@@ -5848,23 +7167,70 @@ private:
             pending_.clear();
             state_ = reason_ = reason;
             // Under the lock, so watch_loop either sees off_ before it issues another read or has one pending here.
+#if defined(__linux__)
+            native_watch_.reset();
+            watching_ = false;
+#else
             if (watching_) CancelIoEx(watch_.h, &overlapped_);
+#endif
         }
         watch_cv_.notify_all();
     }
 
     // Records which folder root_handle_ opened. CONTRACT: applier thread, or start() before the threads run.
     void note_root_id() {
+#if defined(__linux__)
+        posix_fs::Identity id{};
+        bool known = false;
+        try {
+            if (root_handle_) { const auto info = posix_fs::metadata(root_handle_.h); id = info.identity; known = info.directory(); }
+        } catch (const std::runtime_error&) {}
+        std::lock_guard lock(watch_mutex_);
+        root_id_ = id;
+        root_id_known_ = known;
+#else
+
         FILE_ID_INFO id{};
         const bool known = root_handle_ && file_object_id(root_handle_.h, id);
         std::lock_guard lock(watch_mutex_);
         root_id_ = id;
         root_id_known_ = known;
-    }
+    #endif
+}
 
     // Reopens the root and, when the watcher stopped, the watch itself. The old watch thread has returned before
     // watch_ and overlapped_ are reused. CONTRACT: applier thread only.
     bool restart_watch() {
+#if defined(__linux__)
+        root_handle_ = Handle(open_root_directory(root_.path));
+        note_root_id();
+        cursor_ = DirCursor{};
+        scopes_.clear();
+        std::shared_ptr<DirectoryWatch> watcher;
+        try {
+            if (root_handle_) watcher = std::make_shared<DirectoryWatch>(native_path(utf8(root_.path)), true, root_handle_.h);
+        } catch (const std::exception& error) {
+            std::lock_guard lock(watch_mutex_);
+            reason_ = std::string("the watcher cannot be restarted: ") + error.what();
+            return false;
+        }
+        if (!watcher || watcher->failed()) {
+            std::lock_guard lock(watch_mutex_);
+            reason_ = "the root cannot be watched";
+            return false;
+        }
+        {
+            std::lock_guard lock(watch_mutex_);
+            if (off_) return false;
+            native_watch_ = watcher;
+            watching_ = true;
+            rescan_ = true;
+        }
+        watch_cv_.notify_all();
+        std::thread([this, watcher] { watch_loop(watcher); }).detach();
+        return true;
+#else
+
         root_handle_ = Handle(open_root_directory(root_.path));
         note_root_id();
         cursor_ = DirCursor{};
@@ -5893,7 +7259,8 @@ private:
         }
         std::thread([this] { watch_loop(); }).detach();
         return true;
-    }
+    #endif
+}
 
     // True when it built the index now (no usable file on disk).
     bool load_or_build() {
@@ -5929,19 +7296,33 @@ private:
         ids_.clear();
         ids_.reserve(base_->files());
         for (uint32_t id = 0; id < base_->files(); ++id) ids_.emplace(base_->path(id), id);
+#if defined(_WIN32)
+        ordered_paths_.clear();
+        ordered_paths_.reserve(base_->files());
+        for (uint32_t id = 0; id < base_->files(); ++id)
+            ordered_paths_.emplace_back(path_wide(base_->path(id)), id);
+        std::sort(ordered_paths_.begin(), ordered_paths_.end(), [](const auto& a, const auto& b) {
+            return compare_index_paths(a.first, b.first) == CSTR_LESS_THAN;
+        });
+#endif
         dead_.assign(base_->files(), false);
     }
 
     // The handle and ignore scope (with its own rules) of a directory below the root, or false when it is gone, a
     // link, hidden or ignored. CONTRACT: applier thread only.
-    bool directory(const std::string& relative, HANDLE& handle, std::shared_ptr<const IgnoreScope>& scope) {
+    bool directory(const std::string& relative, native_io::File& handle, std::shared_ptr<const IgnoreScope>& scope) {
         handle = cursor_.open(root_handle_.h, relative);
-        if (handle == INVALID_HANDLE_VALUE) {
+        if (handle == native_io::invalid) {
             // A folder denied to this user is outside the selection, as visit_directory skips it.
+#if defined(__linux__)
+            if (cursor_.last_status == ENOENT || cursor_.last_status == ENOTDIR ||
+                cursor_.last_status == EACCES || cursor_.last_status == EPERM || cursor_.last_status == ESTALE) return false;
+#else
             if (cursor_.last_status == static_cast<NTSTATUS>(0xC0000034L) ||
                 cursor_.last_status == static_cast<NTSTATUS>(0xC000003AL) ||
                 cursor_.last_status == static_cast<NTSTATUS>(0xC0000103L) ||
                 cursor_.last_status == static_cast<NTSTATUS>(0xC0000022L)) return false;
+#endif
             throw std::runtime_error("cannot verify a live-index directory");
         }
         const auto with_rules = [&](std::shared_ptr<const IgnoreScope> parent, const std::string& dir) {
@@ -5949,8 +7330,15 @@ private:
             next->parent = parent;
             std::wstring wide;
             index_widen(dir, wide);
+#if defined(_WIN32)
             std::replace(wide.begin(), wide.end(), L'/', L'\\');
-            read_ignore_rules(dir.empty() ? root_.path : join_path(root_.path, wide), dir, true, true, next->rules, dir.empty() ? root_handle_.h : cursor_.handles[std::count(dir.begin(), dir.end(), '/')].h);
+#endif
+#if defined(__linux__)
+            constexpr bool git_dir = true;
+#else
+            constexpr bool git_dir = false;
+#endif
+            read_ignore_rules(dir.empty() ? root_.path : join_path(root_.path, wide), dir, true, true, next->rules, dir.empty() ? root_handle_.h : cursor_.handles[std::count(dir.begin(), dir.end(), '/')].h, git_dir);
             return next->rules.empty() ? parent : std::shared_ptr<const IgnoreScope>(std::move(next));
         };
         auto cached = scopes_.find("");
@@ -5966,11 +7354,13 @@ private:
             auto it = scopes_.find(prefix);
             if (it == scopes_.end()) {
                 bool selected = !name.empty() && !hidden_entry(name, 0) && !ignored_path(scope.get(), prefix, true);
+#if defined(_WIN32)
                 FILE_BASIC_INFO basic{};
                 if (selected && depth < cursor_.handles.size() &&
                     GetFileInformationByHandleEx(cursor_.handles[depth].h, FileBasicInfo, &basic, sizeof(basic)) &&
                     (link_entry(basic.FileAttributes) || hidden_entry(name, basic.FileAttributes)))
                     selected = false;
+#endif
                 it = scopes_.emplace(prefix, DirState{selected, selected ? with_rules(scope, prefix) : scope}).first;
             }
             if (!it->second.selected) return false;
@@ -5994,6 +7384,47 @@ private:
 
     // Re-reads one changed path. CONTRACT: applier thread only.
     void apply_path(const std::string& relative) {
+#if defined(__linux__)
+        const size_t slash = relative.rfind('/');
+        const std::string parent = slash == std::string::npos ? std::string() : relative.substr(0, slash);
+        const std::string name = slash == std::string::npos ? relative : relative.substr(slash + 1);
+        forget_scopes(relative);
+        if (name == ".gitignore" || name == ".ignore" || name == ".shignore" || name == ".git") forget_scopes(parent);
+        native_io::File dir = native_io::invalid;
+        std::shared_ptr<const IgnoreScope> scope;
+        std::wstring wide;
+        if (name.empty() || hidden_entry(name, 0) || !directory(parent, dir, scope) || !index_widen(name, wide)) {
+            remove_tree(relative);
+            return;
+        }
+        struct stat info{};
+        if (fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            const int code = errno;
+            if (code == ENOENT || code == ENOTDIR || binary_extension(name) || ignored_path(scope.get(), relative, false))
+                remove_tree(relative);
+            else { OverlayFile file; file.flags = unindexed_file; put(relative, std::move(file)); }
+            return;
+        }
+        const bool is_directory = S_ISDIR(info.st_mode);
+        if (S_ISLNK(info.st_mode) || (!is_directory && !S_ISREG(info.st_mode)) ||
+            ignored_path(scope.get(), relative, is_directory) || (!is_directory && binary_extension(name))) {
+            remove_tree(relative);
+            return;
+        }
+        if (is_directory) { reconcile(relative); return; }
+        if (info.st_size < 0) throw std::runtime_error("negative live-index file size");
+        bool denied = false;
+        Handle file(open_relative(dir, wide, false, denied));
+        if (!file) {
+            OverlayFile unreadable;
+            unreadable.size = static_cast<uint64_t>(info.st_size);
+            unreadable.flags = unindexed_file;
+            put(relative, std::move(unreadable));
+            return;
+        }
+        index_file(relative, file.h, static_cast<uint64_t>(info.st_size));
+#else
+
         const size_t slash = relative.rfind('/');
         const std::string parent = slash == std::string::npos ? std::string() : relative.substr(0, slash);
         const std::string name = slash == std::string::npos ? relative : relative.substr(slash + 1);
@@ -6052,15 +7483,16 @@ private:
             return;
         }
         index_file(relative, h.h, static_cast<uint64_t>(standard.EndOfFile.QuadPart));
+    #endif
     }
 
     // CONTRACT: applier thread only.
-    void index_file(const std::string& relative, HANDLE h, uint64_t listed) {
+    void index_file(const std::string& relative, native_io::File h, uint64_t listed) {
         OverlayFile file;
         file.size = listed;
         std::optional<DecodedText> decoded;
         std::string_view contents;
-        const IndexRead kind = index_text(h, whole_text_bytes, raw_, decoded, contents, file.size, file.write_time);
+        const IndexRead kind = index_text(h, whole_text_bytes, raw_, decoded, contents, file.size, file.write_time, file.change_time);
         if (kind == IndexRead::unreadable) {
             file.flags = unindexed_file;
         } else if (kind == IndexRead::text) {
@@ -6116,7 +7548,7 @@ private:
         // this thread starts merges, so once a running one has ended none can start before this reconcile returns.
         merging_.wait(true);
         forget_scopes(start);
-        HANDLE first = INVALID_HANDLE_VALUE;
+        native_io::File first = native_io::invalid;
         std::shared_ptr<const IgnoreScope> first_scope;
         if (!directory(start, first, first_scope)) {
             if (!start.empty()) remove_tree(start);
@@ -6144,7 +7576,7 @@ private:
         while (!stack.empty()) {
             Item item = std::move(stack.back());
             stack.pop_back();
-            const HANDLE handle = item.handle ? item.handle->h : first;
+            const native_io::File handle = item.handle ? item.handle->h : first;
             if (!list_directory(handle, listing, entries))
                 throw std::runtime_error("cannot completely enumerate a directory while reconciling the live index");
             std::shared_ptr<const IgnoreScope> scope = item.scope;
@@ -6155,7 +7587,9 @@ private:
                     auto next = std::make_shared<IgnoreScope>();
                     next->parent = scope;
                     index_widen(item.relative, wide);
+#if defined(_WIN32)
                     std::replace(wide.begin(), wide.end(), L'/', L'\\');
+#endif
                     read_ignore_rules(join_path(root_.path, wide), item.relative, gitignore, dotignore, next->rules, handle,
                                       git_dir);
                     if (!next->rules.empty()) scope = std::move(next);
@@ -6163,20 +7597,24 @@ private:
             }
             for (const auto& entry : entries) {
                 if (!try_utf8(entry.name, name) || name.empty()) continue;
-                const bool is_directory = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                const bool is_directory = (entry.attributes & directory_attribute) != 0;
                 if (link_entry(entry.attributes) || hidden_entry(name, entry.attributes)) continue;
                 relative = item.relative.empty() ? name : item.relative + "/" + name;
                 if (ignored_path(scope.get(), relative, is_directory)) continue;
                 if (is_directory) {
                     bool denied = false;
-                    NTSTATUS status = 0;
-                    HANDLE child = open_relative(handle, entry.name, true, denied, &status);
-                    if (child == INVALID_HANDLE_VALUE) {
+                    OpenStatus status = 0;
+                    native_io::File child = open_relative(handle, entry.name, true, denied, &status);
+                    if (child == native_io::invalid) {
                         // CONTRACT: as visit_directory, which index_tree builds with: a folder gone meanwhile or
                         // denied to this user is skipped. Throwing for a denied folder failed the index on every
                         // reconcile while walks skipped it.
+#if defined(__linux__)
+                        if (denied || status == ENOENT || status == ENOTDIR || status == ESTALE) continue;
+#else
                         if (denied || status == static_cast<NTSTATUS>(0xC0000034L) ||
                             status == static_cast<NTSTATUS>(0xC000003AL)) continue;
+#endif
                         throw std::runtime_error("cannot open a directory while reconciling the live index");
                     }
                     stack.push_back({relative, std::make_shared<Handle>(child), scope, false});
@@ -6184,12 +7622,22 @@ private:
                 }
                 if (binary_extension(name)) continue;
                 sync::SharedLockGuard lock(data_);
+#if defined(_WIN32)
+                const uint64_t change_time = entry.change_time;
+                const bool has_revision = change_time != 0;
+#else
+                const uint64_t change_time = 0;
+                const bool has_revision = true;
+#endif
                 if (const auto it = overlay_.find(relative); it != overlay_.end()) {
                     seen_overlay.insert(relative);
-                    if (!it->second.removed && it->second.size == entry.size && it->second.write_time == entry.write_time) continue;
+                    if (has_revision && !it->second.removed && it->second.size == entry.size &&
+                        it->second.write_time == entry.write_time && it->second.change_time == change_time) continue;
                 } else if (const auto id = ids_.find(relative); id != ids_.end() && !dead_[id->second]) {
                     seen_base[id->second] = true;
-                    if (base_->file_size(id->second) == entry.size && base_->write_time(id->second) == entry.write_time) continue;
+                    if (has_revision && base_->file_size(id->second) == entry.size &&
+                        base_->write_time(id->second) == entry.write_time &&
+                        base_->change_time(id->second) == change_time) continue;
                 }
                 changed.push_back(relative);
             }
@@ -6251,7 +7699,7 @@ private:
         for (uint32_t id = 0; id < base->files(); ++id) {
             if (dead[id]) continue;
             remap[id] = static_cast<uint32_t>(files.size());
-            files.push_back({std::string(base->path(id)), base->file_size(id), base->write_time(id), base->flags(id)});
+            files.push_back({std::string(base->path(id)), base->file_size(id), base->write_time(id), base->change_time(id), base->flags(id)});
         }
         PostingSorter sorter(ensure_index_directory(file_), index_sort_budget, 1);
         std::unordered_set<uint32_t> dense;
@@ -6270,7 +7718,7 @@ private:
         for (const auto& [path, file] : overlay) {
             if (file.removed) continue;
             const auto id = static_cast<uint32_t>(files.size());
-            files.push_back({path, file.size, file.write_time, file.flags});
+            files.push_back({path, file.size, file.write_time, file.change_time, file.flags});
             if (!file.grams.empty()) sorter.add_file(0, id, file.grams);
         }
         write_index_file(file_, root_final_, files, sorter, dense);
@@ -6302,6 +7750,13 @@ private:
     sync::SharedMutex data_;
     std::shared_ptr<IndexView> base_ SHGREP_GUARDED_BY(data_);
     std::unordered_map<std::string_view, uint32_t> ids_ SHGREP_GUARDED_BY(data_);  // base path -> id; views into base_'s mapping
+#if defined(_WIN32)
+    static int compare_index_paths(std::wstring_view left, std::wstring_view right) {
+        return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+                                    right.data(), static_cast<int>(right.size()), TRUE);
+    }
+    std::vector<std::pair<std::wstring, uint32_t>> ordered_paths_ SHGREP_GUARDED_BY(data_);
+#endif
     std::vector<bool> dead_ SHGREP_GUARDED_BY(data_);                               // base ids superseded by overlay_
     std::map<std::string, OverlayFile> overlay_ SHGREP_GUARDED_BY(data_);          // sorted, so a directory's entries are one range
     uint64_t seq_ SHGREP_GUARDED_BY(data_) = 0;
@@ -6310,11 +7765,16 @@ private:
     // Watcher state. watch_mutex_ guards everything here except notify_ while a read is pending.
     std::mutex watch_mutex_;
     std::condition_variable watch_cv_;
+#if defined(__linux__)
+    std::shared_ptr<DirectoryWatch> native_watch_;
+#else
     Handle watch_;
     HANDLE event_ = nullptr;
     OVERLAPPED overlapped_{};
     std::vector<uint64_t> notify_ = std::vector<uint64_t>((1u << 20) / sizeof(uint64_t));  // 1 MiB, DWORD-aligned
+#endif
     std::set<std::string> pending_;
+    uint64_t ignore_revision_ = 0;
     bool ready_ = false, failed_ = false, rescan_ = false, rescanning_ = false, busy_ = false;
     bool watching_ = false;  // a watch_loop thread owns watch_ and overlapped_
     bool off_ = false;  // turn_off: the index stays off for good
@@ -6322,7 +7782,11 @@ private:
     std::string state_ = "the index is being built";
     std::string reason_;     // the last failure, kept for the recovery's state text
     // The folder root_handle_ opened, so a request can check that its validated root is the one indexed here.
+#if defined(__linux__)
+    posix_fs::Identity root_id_{};
+#else
     FILE_ID_INFO root_id_{};
+#endif
     bool root_id_known_ = false;
 
     // Applier thread state.
@@ -6348,15 +7812,20 @@ LiveIndex* find_live_index(const std::wstring& root_final) {
     std::lock_guard lock(live_mutex());
     for (LiveIndex* live : live_indexes()) {
         const std::wstring& final = live->final_path_text();
-        if (final.size() == root_final.size() &&
-            CompareStringOrdinal(final.data(), static_cast<int>(final.size()), root_final.data(),
-                                 static_cast<int>(root_final.size()), TRUE) == CSTR_EQUAL)
-            return live;
+        if (final.size() == root_final.size() && same_name(final, root_final.c_str())) return live;
     }
     return nullptr;
 }
 
+// An environment variable as text; empty when unset or not valid UTF-8 on Linux.
 std::wstring environment_text(const wchar_t* name) {
+#if defined(__linux__)
+    try {
+        const std::string key = unicode::utf8(name);
+        const char* value = std::getenv(key.c_str());
+        return value ? unicode::wide(value) : std::wstring{};
+    } catch (const std::runtime_error&) { return {}; }
+#else
     const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
     if (size == 0) return {};
     std::wstring value(size, L'\0');
@@ -6364,20 +7833,42 @@ std::wstring environment_text(const wchar_t* name) {
     if (written == 0 || written >= size) return {};
     value.resize(written);
     return value;
+#endif
 }
 
 // The final path of an existing folder, or empty.
 std::wstring final_folder(const std::wstring& path) {
+#if defined(__linux__)
+    try {
+        auto directory = posix_fs::open_directory(fs::absolute(native_path(utf8(path))));
+        return final_path(directory.value);
+    } catch (const std::runtime_error&) { return {}; }
+#else
     Handle h(CreateFileW(absolute_long_path(fs::path(path)).c_str(), FILE_READ_ATTRIBUTES,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                          FILE_FLAG_BACKUP_SEMANTICS, nullptr));
     if (!h) return {};
     try { return final_path(h.h); } catch (const std::runtime_error&) { return {}; }
+#endif
 }
 
-// True when `final` (a final path) is too broad for the live index: a drive or network share root, or a folder that is
-// or holds the user profile, Windows, Program Files or ProgramData. Indexing one would read most of the disk.
+// True when `final` (a final path) is too broad for the live index: a filesystem root, or a folder that is or holds
+// the user's home folder or a system tree. Indexing one would read most of the disk.
 bool broad_index_root(const std::wstring& final) {
+#if defined(__linux__)
+    if (final == L"/") return true;
+    const std::wstring configured_home = environment_text(L"HOME");
+    if (!configured_home.empty()) {
+        const std::wstring resolved_home = final_folder(configured_home);
+        if (inside(configured_home, final) || (!resolved_home.empty() && inside(resolved_home, final))) return true;
+    }
+    for (const wchar_t* known : {L"/home", L"/root", L"/usr", L"/etc", L"/var", L"/opt", L"/boot", L"/proc",
+                                L"/sys", L"/dev", L"/run", L"/srv", L"/media", L"/mnt"}) {
+        const std::wstring folder = final_folder(known);
+        if (!folder.empty() && inside(folder, final)) return true;
+    }
+    return false;
+#else
     constexpr std::wstring_view unc = L"\\\\?\\UNC\\", local = L"\\\\?\\";
     std::wstring_view rest = final;
     const bool network = rest.starts_with(unc);
@@ -6393,6 +7884,7 @@ bool broad_index_root(const std::wstring& final) {
         if (!known.empty() && inside(known, final)) return true;
     }
     return false;
+#endif
 }
 
 // A snapshot index (`shgrep index`) checked against the tree while the root is walked: a listed file whose size and
@@ -6403,24 +7895,26 @@ bool broad_index_root(const std::wstring& final) {
 struct SnapshotFilter {
     std::wstring root;  // the walk root's path, which the walker's paths start with
     std::shared_ptr<IndexView> view;
-    std::unordered_map<std::string_view, uint32_t> ids;  // snapshot path -> id; views into view's mapping
+    const std::unordered_map<std::string_view, uint32_t>* ids = nullptr;  // owned by view
     std::vector<bool> candidate;                         // by id
     std::atomic<uint64_t> changed{0}, skipped{0};
 };
 
 // True when the walked file `path` is unchanged since the snapshot and cannot match, so it need not be opened.
 bool snapshot_skips(const std::vector<std::unique_ptr<SnapshotFilter>>& filters, const std::wstring& path, uint64_t size,
-                    uint64_t write_time) {
+                    uint64_t write_time, uint64_t change_time) {
+#if defined(_WIN32)
+    if (!change_time) return false;
+#endif
     for (const auto& f : filters) {
         if (path.size() <= f->root.size() ||
-            CompareStringOrdinal(path.data(), static_cast<int>(f->root.size()), f->root.data(),
-                                 static_cast<int>(f->root.size()), TRUE) != CSTR_EQUAL)
+            !same_name(std::wstring_view(path).substr(0, f->root.size()), f->root.c_str()))
             continue;
         thread_local std::string relative;
         if (!index_relative(path, f->root, relative)) return false;
-        const auto it = f->ids.find(relative);
-        if (it == f->ids.end() || !write_time || f->view->file_size(it->second) != size ||
-            f->view->write_time(it->second) != write_time) {
+        const auto it = f->ids->find(relative);
+        if (it == f->ids->end() || !write_time || f->view->file_size(it->second) != size ||
+            f->view->write_time(it->second) != write_time || f->view->change_time(it->second) != change_time) {
             ++f->changed;
             return false;
         }
@@ -6443,7 +7937,7 @@ std::string prepare_index(const Request& r, const SearchContext& context, const 
     const bool tell = r.index_requested;
     if (r.invert) return tell ? "[index not used: invert needs every file]\n" : "";
     if (r.output == "files_without_match") return tell ? "[index not used: files_without_match needs every file]\n" : "";
-    if (r.hidden || r.no_ignore || r.sniff_all)
+    if (r.hidden || r.hidden_files || r.no_ignore || r.sniff_all)
         return tell ? "[index not used: it holds the default selection, without hidden, ignored or binary-extension files]\n"
                     : "";
     std::string note;
@@ -6451,6 +7945,10 @@ std::string prepare_index(const Request& r, const SearchContext& context, const 
     bool live_used = false;
     std::vector<WalkRoot> walked;
     for (auto& root : roots) {
+        if (control.interrupted()) {
+            walked.push_back(std::move(root));
+            continue;
+        }
         std::string display;
         try_utf8(root.path, display);
         if (LiveIndex* live = find_live_index(root.final)) {
@@ -6485,8 +7983,8 @@ std::string prepare_index(const Request& r, const SearchContext& context, const 
             uses.push_back(std::move(*use));
             continue;
         }
-        auto view = std::make_shared<IndexView>(index_file_path(context, root.final), root.final);
-        if (!*view) {
+        auto view = snapshot_index(index_file_path(context, root.final), root.final);
+        if (!view || !*view) {
             if (tell) note += "[index: none for " + display + "; build it with: shgrep index --root \"" + display + "\"]\n";
             walked.push_back(std::move(root));
             continue;
@@ -6504,8 +8002,7 @@ std::string prepare_index(const Request& r, const SearchContext& context, const 
         filter->root = root.path;
         filter->candidate.assign(view->files(), false);
         for (uint32_t id : *ids) filter->candidate[id] = true;
-        filter->ids.reserve(view->files());
-        for (uint32_t id = 0; id < view->files(); ++id) filter->ids.emplace(view->path(id), id);
+        filter->ids = &view->path_ids();
         filter->view = std::move(view);
         filters.push_back(std::move(filter));
         walked.push_back(std::move(root));
@@ -6523,7 +8020,7 @@ std::string prepare_index(const Request& r, const SearchContext& context, const 
 namespace {
 struct IndexLogState {
     std::mutex mutex;
-    HANDLE file = INVALID_HANDLE_VALUE;
+    native_io::File file = native_io::invalid;
     std::move_only_function<void(bool, const std::string&)> listener;
 };
 // COMPAT: never destroyed; detached index threads may log until the process exits.
@@ -6536,9 +8033,23 @@ IndexLogState& index_log_state() {
 // %LOCALAPPDATA%\shgrep\index.log for a workspace too broad to write into. Without a file, stderr and the listener
 // still get every line.
 void open_index_log(const SearchContext& context, bool broad) {
-    HANDLE file = INVALID_HANDLE_VALUE;
+    native_io::File file = native_io::invalid;
     std::string where;
     try {
+#if defined(__linux__)
+        SearchContext log_context = context;
+        fs::path path;
+        if (!broad) {
+            path = fs::absolute(context.allowed_roots.front()).lexically_normal() / ".shgrep" / "index.log";
+        } else if (const char* home = std::getenv("HOME"); home && *home) {
+            log_context.allowed_roots = {fs::path(home)};
+            path = fs::path(home) / ".cache" / "shgrep" / "index.log";
+        }
+        if (!path.empty()) {
+            file = create_workspace_metadata_log(log_context, path);
+            where = path.native();
+        }
+#else
         if (!broad) {
             const fs::path path = fs::absolute(context.allowed_roots.front()).lexically_normal() / cache_directory_name / L"index.log";
             file = static_cast<HANDLE>(create_workspace_metadata_log(context, path));
@@ -6553,14 +8064,21 @@ void open_index_log(const SearchContext& context, bool broad) {
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file != INVALID_HANDLE_VALUE) try_utf8((folder / L"index.log").wstring(), where);
         }
+#endif
     } catch (const std::exception& e) {
         std::fprintf(stderr, "shgrep: index: cannot open the index log: %s\n", e.what());
-        file = INVALID_HANDLE_VALUE;
+        file = native_io::invalid;
     }
     {
         auto& log = index_log_state();
         std::lock_guard lock(log.mutex);
-        if (log.file != INVALID_HANDLE_VALUE) CloseHandle(log.file);
+        if (log.file != native_io::invalid) {
+#if defined(__linux__)
+            ::close(log.file);
+#else
+            CloseHandle(log.file);
+#endif
+        }
         log.file = file;
     }
     if (!where.empty()) std::fprintf(stderr, "shgrep: index: log file %s\n", where.c_str());
@@ -6568,23 +8086,39 @@ void open_index_log(const SearchContext& context, bool broad) {
 } // namespace
 
 void index_log(bool warning, const std::string& message) {
+    char stamp[32]{};
+#if defined(__linux__)
+    const std::time_t now = std::time(nullptr);
+    std::tm t{};
+    if (localtime_r(&now, &t)) std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &t);
+#else
     SYSTEMTIME t{};
     GetLocalTime(&t);
-    char stamp[32];
     std::snprintf(stamp, sizeof(stamp), "%04u-%02u-%02u %02u:%02u:%02u", static_cast<unsigned>(t.wYear),
                   static_cast<unsigned>(t.wMonth), static_cast<unsigned>(t.wDay), static_cast<unsigned>(t.wHour),
                   static_cast<unsigned>(t.wMinute), static_cast<unsigned>(t.wSecond));
+#endif
     const std::string line = std::string(stamp) + (warning ? "  WARNING  " : "  INFO     ") + message + "\r\n";
     auto& log = index_log_state();
     std::lock_guard lock(log.mutex);
     std::fprintf(stderr, "shgrep: index: %s\n", message.c_str());
-    if (log.file != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        if (!WriteFile(log.file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) || written != line.size()) {
-            const DWORD code = GetLastError();
-            CloseHandle(log.file);
-            log.file = INVALID_HANDLE_VALUE;
-            std::fprintf(stderr, "shgrep: index: the index log file stopped (Windows error %lu)\n", code);
+    if (log.file != native_io::invalid) {
+        size_t at = 0;
+        while (at < line.size()) {
+            uint32_t written = 0;
+            const uint32_t wanted = static_cast<uint32_t>(std::min<size_t>(line.size() - at, 65536));
+            if (!native_io::write(log.file, line.data() + at, wanted, written) || !written) {
+                const auto code = native_io::last_error();
+#if defined(__linux__)
+                ::close(log.file);
+#else
+                CloseHandle(log.file);
+#endif
+                log.file = native_io::invalid;
+                std::fprintf(stderr, "shgrep: index: the index log file stopped (OS error %u)\n", code);
+                break;
+            }
+            at += written;
         }
     }
     if (log.listener) {
@@ -6600,7 +8134,7 @@ void set_index_log_listener(std::move_only_function<void(bool warning, const std
 
 bool workspace_too_broad(const SearchContext& context) {
     if (context.allowed_roots.empty()) return false;
-    const std::wstring final = final_folder(context.allowed_roots.front().wstring());
+    const std::wstring final = final_folder(path_text(context.allowed_roots.front()));
     return !final.empty() && broad_index_root(final);
 }
 
@@ -6619,17 +8153,18 @@ void start_live_indexes(const SearchContext& context) {
     //   names others. Other roots are walked, or use a snapshot that `shgrep index` built.
     const fs::path& allowed = context.allowed_roots.front();
     std::string display;
-    try_utf8(fs::absolute(allowed).lexically_normal().wstring(), display);
-    Handle root(CreateFileW(absolute_long_path(allowed).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    try_utf8(path_text(fs::absolute(allowed).lexically_normal()), display);
+    Handle root(open_root_directory(path_text(fs::absolute(allowed).lexically_normal())));
     if (!root) {
-        const DWORD code = GetLastError();
+        std::string why = "live index off: the workspace " + display + " cannot be opened";
+#if defined(_WIN32)
+        why += " (Windows error " + std::to_string(GetLastError()) + ")";
+#endif
         open_index_log(context, true);
-        index_log(true, "live index off: the workspace " + display + " cannot be opened (Windows error " +
-                            std::to_string(code) + ")");
+        index_log(true, why);
         return;
     }
-    WalkRoot walk_root{fs::absolute(allowed).lexically_normal().wstring(), final_path(root.h)};
+    WalkRoot walk_root{path_text(fs::absolute(allowed).lexically_normal()), final_path(root.h)};
     const bool broad = broad_index_root(walk_root.final);
     open_index_log(context, broad);
     if (broad) {
@@ -6660,7 +8195,68 @@ void start_live_indexes(const SearchContext& context) {
 namespace {
 Json run_unlocked(const std::string& name, const Json& arguments, const SearchContext& context,
                   const std::shared_ptr<std::atomic_bool>& cancelled, std::shared_ptr<TextStream>* text_stream = nullptr,
-                  uint64_t text_limit = 0);
+                  uint64_t text_limit = 0, bool grep_lines = false);
+
+// Keep exact results and counts intact. A completed, empty ranked identifier lookup can carry
+// related source locations in its existing text or ranking note, within the same request.
+void add_related_identifier_hits(Json& result, const Json& args, const SearchContext& context,
+                                 const std::shared_ptr<std::atomic_bool>& cancelled) {
+    const Json* summary = result.get("summary");
+    if (!summary || !summary->get("matches_found") || summary->get("matches_found")->integer() != 0 ||
+        text(*summary, "status") != "complete" || !args.get("pattern") || !args.get("intent") ||
+        text(args, "intent").find_first_not_of(" \t\r\n") == std::string::npos ||
+        boolean(args, "invert", false) || boolean(args, "exhaustive", false) ||
+        args.get("patterns") || args.get("backend")) return;
+    const auto output = text(args, "output", "lines");
+    if (output != "lines" && output != "json") return;
+    const auto pattern = related_identifier_pattern(text(args, "pattern"), text(args, "mode") == "literal");
+    if (pattern.empty()) return;
+    // A single word's spelling is that word in any case and inside longer names: a search that already ignored case
+    //   and word boundaries found everything it would.
+    if (pattern.find('[') == std::string::npos && boolean(args, "case_insensitive", false) && !boolean(args, "word", false))
+        return;
+    const size_t cap = bounded(args, "max_output_bytes", 0, 512, 1048576);
+    const size_t base = cap ? Json::escaped_size(result.dump()) + 256 : 0;
+    if (cap && (base >= cap || cap - base < 1024)) return;
+    const auto outer_deadline = request_deadline(Clock::time_point::max());
+    if (outer_deadline <= Clock::now() + std::chrono::milliseconds(250)) return;
+    auto query = args.object();
+    query["pattern"] = pattern;
+    query["mode"] = "regex";
+    query["case_insensitive"] = true;
+    query["word"] = false;
+    query["output"] = "lines";
+    query["line_numbers"] = true;
+    query["block"] = false;
+    query["multiline"] = false;
+    query.erase("before_lines");
+    query.erase("after_lines");
+    query["context_lines"] = int64_t{0};
+    const auto requested = bounded(args, "max_results", 4, 0, 10000);
+    query["max_results"] = static_cast<int64_t>(requested ? std::min<uint32_t>(requested, 4) : 4);
+    query["max_line_bytes"] = int64_t{240};
+    query["max_output_bytes"] = static_cast<int64_t>(cap ? std::min<size_t>(2048, cap - base) : 2048);
+    SearchContext keyword = context;
+    keyword.keyword_only = true;
+    std::string evidence;
+    try {
+        const RequestDeadline budget(std::min(outer_deadline - std::chrono::milliseconds(100), Clock::now() + std::chrono::milliseconds(500)));
+        const Json nearby = run_unlocked("search", Json(std::move(query)), keyword, cancelled, nullptr, 0, true);
+        const Json* info = nearby.get("summary");
+        if (!info || !info->get("matches_returned") || !info->get("matches_returned")->integer()) return;
+        evidence = "[Related identifier spellings; exact matches: 0]\n" + text(nearby, "text");
+    } catch (const std::runtime_error&) {
+        if ((cancelled && cancelled->load()) || Clock::now() >= outer_deadline) throw;
+        return;  // The optional lookup must not invalidate a completed exact search.
+    }
+    if (cap && Json::escaped_size(Json(evidence).dump()) + 32 > cap - base) return;
+    auto& fields = std::get<Json::Object>(result.value);
+    if (output == "lines") fields["text"] = text(result, "text") + evidence;
+    else if (auto rank = fields.find("ranking"); rank != fields.end()) {
+        auto& report = std::get<Json::Object>(rank->second.value);
+        report["note"] = text(rank->second, "note") + "\n" + evidence;
+    }
+}
 
 // The identifier at a 1-based line and UTF-16 column, as a navigation request names it.
 std::string identifier_at(const std::string& text, int64_t line, int64_t column) {
@@ -6673,6 +8269,32 @@ std::string identifier_at(const std::string& text, int64_t line, int64_t column)
     const size_t end = text.find_first_of("\r\n", start);
     const std::string row = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
     if (row.empty()) return {};
+#if defined(__linux__)
+    // A column counts UTF-16 code units, as LSP does; each unit maps back to its byte offset in the UTF-8 row.
+    std::vector<size_t> offsets;
+    try {
+        size_t byte = 0;
+        for (const char32_t value : unicode::decode(row)) {
+            const size_t length = value < 0x80 ? 1 : value < 0x800 ? 2 : value < 0x10000 ? 3 : 4;
+            offsets.push_back(byte);
+            if (value >= 0x10000) offsets.push_back(byte);  // the low surrogate starts at the same byte
+            byte += length;
+        }
+        offsets.push_back(byte);
+    } catch (const std::runtime_error&) { return {}; }
+    const size_t units = offsets.size() - 1;
+    const size_t column_start = static_cast<size_t>(std::max<int64_t>(column - 1, 0));
+    if (column_start >= units) return {};
+    const auto word = [&](size_t unit) {
+        const char c = row[offsets[unit]];
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    };
+    size_t begin = column_start, finish = column_start;
+    while (begin > 0 && word(begin - 1)) --begin;
+    while (finish < units && word(finish)) ++finish;
+    if (begin == finish) return {};
+    return row.substr(offsets[begin], offsets[finish] - offsets[begin]);
+#else
     const int n = MultiByteToWideChar(CP_UTF8, 0, row.data(), static_cast<int>(row.size()), nullptr, 0);
     std::wstring wide(static_cast<size_t>(std::max(n, 0)), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, row.data(), static_cast<int>(row.size()), wide.data(), n);
@@ -6685,6 +8307,7 @@ std::string identifier_at(const std::string& text, int64_t line, int64_t column)
     std::string name;
     if (begin == finish || !try_utf8(std::wstring_view(wide).substr(begin, finish - begin), name)) return {};
     return name;
+#endif
 }
 
 // Symbol names a navigation request asks about: last name-path components, without overload index or C++ scope.
@@ -6711,7 +8334,9 @@ Json word_search(const std::vector<std::string>& names, const Json& arguments, c
                  const SearchContext& context, const std::shared_ptr<std::atomic_bool>& cancelled) {
     Json::Object query{{"operation", "text"}, {"patterns", Json::Array(names.begin(), names.end())}, {"mode", "literal"},
                        {"word", true}, {"output", output}};
-    if (const Json* intent = arguments.get("intent")) query.emplace("intent", *intent);
+    if (const auto intent = text(arguments, "intent"); intent.find_first_not_of(" \t\r\n") != std::string::npos)
+        query.emplace("intent", intent);
+    else query.emplace("exhaustive", true);
     if (arguments.get("allow_text_fallback")) query.emplace("allow_text_fallback", *arguments.get("allow_text_fallback"));
     if (arguments.get("timeout_ms")) query.emplace("timeout_ms", *arguments.get("timeout_ms"));
     if (!path.empty()) query.emplace("path", path);
@@ -6756,7 +8381,7 @@ std::optional<Json> text_fallback(const std::string& operation, const Json& argu
         where = directory ? "in " + path : "in this file";
     } else if (descriptor) {
         std::string suffix;
-        if (try_utf8(descriptor->path.extension().wstring(), suffix) && suffix.size() >= 2) {
+        if (try_utf8(path_text(descriptor->path.extension()), suffix) && suffix.size() >= 2) {
             extension = suffix.substr(1);
             where = "in every " + suffix + " file";
         }
@@ -6767,7 +8392,7 @@ std::optional<Json> text_fallback(const std::string& operation, const Json& argu
 }
 // True when a plain text search can open code files: its include/extensions/types filters name a code format, or,
 // without filters, its path/roots are folders or code files. Unknown or wildcard extensions count as code.
-bool text_search_reaches_code(const Json::Object& arguments) {
+bool text_search_reaches_code(const Json::Object& arguments, const SearchContext& context) {
     static const std::set<std::string> plain_types{"json", "md", "toml", "txt", "xml", "yaml", "msbuild"};
     const auto strings = [&](const char* key) {
         std::vector<std::string> out;
@@ -6805,24 +8430,31 @@ bool text_search_reaches_code(const Json::Object& arguments) {
     for (const auto& scope : scopes) {
         const std::filesystem::path target = native_path(scope);
         if (!target.has_extension() || lsp_read_required(target, {})) return true;
+        // A folder named like a file ("fixtures.txt") still holds code: judge it by what it is, not by its suffix
+        //   (src-audit finding 64). A scope that cannot be resolved is left to the backend's own error.
+        try {
+            bool directory = false;
+            (void)source_descriptor(context, scope, &directory);
+            if (directory) return true;
+        } catch (const std::exception&) {}
     }
     return false;
 }
 
 } // namespace
 
-// CONTRACT (plain search tool and REPL text search): a text search that can reach code files needs intent (ranked:
-//   the exact pattern matches, best 10 hunks, at most 3 per file, with a count of the rest) or exhaustive=true (every
-//   match in scan order; MCP output over offload_text_bytes is saved to a file with an inline preview). Non-code
-//   scopes and output=count need neither. Unranked greps and whole-window reads are most of a coding agent's tokens
-//   (SWE-Pruner, arXiv 2601.16746). SHGREP_REQUIRE_INTENT=0 (test suites) turns the rule off. exhaustive is removed
-//   from the arguments: the backend reads it only for its own intent rule (the lsp tool path).
-Json gate_plain_text_search(Json arguments, const SearchContext& context) {
+// Plain and REPL code lookups require intent by default. With intent the exact pattern matches are
+//   ranked (best 10 hunks, at most 3 per file, then the other matched lines one line each); explicit exhaustive scans return matches in scan order
+//   (MCP output over offload_text_bytes is saved to a file with an inline preview). exhaustive=true with intent runs
+//   the unranked scan and *note says that ranking was skipped: refusing either form cost agents a turn each (35 and 17
+//   refused calls in the 2026-11 agent runs). SHGREP_REQUIRE_INTENT=0 permits legacy unranked code lookups.
+//   The gate consumes exhaustive before routing the request to the backend.
+Json gate_plain_text_search(Json arguments, const SearchContext& context, std::string* note) {
     if (!std::holds_alternative<Json::Object>(arguments.value)) return arguments;
     auto& object = std::get<Json::Object>(arguments.value);
     bool exhaustive = false;
     if (const auto it = object.find("exhaustive"); it != object.end()) {
-        if (!std::holds_alternative<bool>(it->second.value)) throw std::runtime_error("exhaustive must be true or false");
+        if (!std::holds_alternative<bool>(it->second.value)) throw UsageError("exhaustive must be true or false");
         exhaustive = it->second.boolean();
         object.erase(it);
     }
@@ -6831,12 +8463,14 @@ Json gate_plain_text_search(Json arguments, const SearchContext& context) {
         return it != object.end() && std::holds_alternative<std::string>(it->second.value) ? it->second.string() : std::string();
     };
     const bool has_intent = text_value("intent").find_first_not_of(" \t\r\n") != std::string::npos;
-    if (exhaustive && has_intent)
-        throw UsageError("exhaustive=true returns every match in scan order; drop intent, or drop exhaustive for "
-                                 "the ranked best 10");
+    if (exhaustive && has_intent) {
+        object.erase("intent");
+        if (note) *note = "[ranking skipped for exhaustive results: full matches stay in scan order; named REPL previews may use intent]\n";
+        return arguments;
+    }
     if (!context.require_intent || exhaustive || has_intent) return arguments;
     if (text_value("operation") != "text" || text_value("output") == "count") return arguments;
-    if (!text_search_reaches_code(object)) return arguments;
+    if (!text_search_reaches_code(object, context)) return arguments;
     // The refusal names the exact calls to make next: errors that name the next call recover far more often than
     // errors that only state the cause (arXiv 2609.35381). An identifier pattern is offered to lsp by name.
     const std::string pattern = text_value("pattern");
@@ -6847,7 +8481,7 @@ Json gate_plain_text_search(Json arguments, const SearchContext& context) {
     throw UsageError(
         "search over code files needs intent. Repeat this call with intent=\"<the task in words>\" added, for example "
         "intent=\"where the swapchain is rebuilt after a resize\": exact pattern matching stays, and the best 10 hunks "
-        "(at most 3 per file) return with a count of the rest. Every text match (comments, strings, impact checks): "
+        "(at most 3 per file) return, then the other matched lines one line each. Every text match (comments, strings, impact checks): "
         "repeat it with exhaustive=true instead; large results are saved to a file with an inline preview. A symbol's "
         "definition and every use: call lsp with method=lsp.find_symbol, arguments={\"name_path_pattern\":\"" + symbol +
         "\"}, then method=lsp.find_referencing_symbols with the name_path and relative_path it returns. output=count, and "
@@ -6857,13 +8491,86 @@ Json gate_plain_text_search(Json arguments, const SearchContext& context) {
 Json run_tool(const std::string& name, const Json& arguments,
               const SearchContext& context, const std::shared_ptr<std::atomic_bool>& cancelled,
               std::shared_ptr<TextStream>* stream, uint64_t text_limit) {
-    if (name == "repl") return run_repl(contracts::normalize_arguments(name, arguments), context, cancelled);
-    if (name == "lsp") return run_lsp_tool(contracts::normalize_arguments(name, arguments), context, cancelled);
-    Json plain_arguments = fallback_arguments(name, arguments, context);
-    if (name == "search") plain_arguments = gate_plain_text_search(std::move(plain_arguments), context);
+    if (name == "repl" || name == "lsp") {
+        // Same contract as run_backend_tool: whatever normalize_arguments rejects is a usage refusal, not a crash out
+        // of the tool dispatch.
+        Json normalized;
+        std::string shape_note;
+        try {
+            normalized = contracts::normalize_arguments(
+                name, name == "repl" ? normalize_repl_shape(arguments, shape_note) : arguments);
+        } catch (const UsageError&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw UsageError(e.what());
+        }
+        if (name != "repl") return run_lsp_tool(normalized, context, cancelled);
+        Json result = run_repl(normalized, context, cancelled);
+        // The mapping line leads the reply text, as fallback_arguments does for the plain tools.
+        if (!shape_note.empty() && std::holds_alternative<Json::Object>(result.value)) {
+            auto& object = std::get<Json::Object>(result.value);
+            const auto text = object.find("text");
+            if (text == object.end()) object.emplace("text", shape_note);
+            else if (std::holds_alternative<std::string>(text->second.value))
+                text->second = shape_note + text->second.string();
+        }
+        return result;
+    }
+    std::string note;
+    Json plain_arguments = fallback_arguments(name, arguments, context, &note);
+    const bool batch = name == "search" && plain_arguments.get("queries");
+    if (name == "search" && !batch) {
+        std::string gate_note;
+        plain_arguments = gate_plain_text_search(std::move(plain_arguments), context, &gate_note);
+        note += gate_note;
+    }
     SearchContext plain = context;
-    plain.require_intent = false;
-    return run_backend_tool(name, plain_arguments, plain, cancelled, stream, text_limit);
+    plain.direct_file_tools = true;
+    if (!batch) plain.require_intent = false;
+    // Read evidence locates lines by byte offset in the text, so a note put before the text moves them with it.
+    const size_t first_span = context.read_evidence ? context.read_evidence->size() : 0;
+    const auto shift_evidence = [&](size_t by) {
+        if (!context.read_evidence) return;
+        for (size_t i = first_span; i < context.read_evidence->size(); ++i) {
+            auto& span = (*context.read_evidence)[i];
+            span.begin += by;
+            for (auto& end : span.line_ends) end += by;
+        }
+    };
+    Json result = run_backend_tool(name, plain_arguments, plain, cancelled, stream, text_limit);
+    // Accepted aliases and skipped ranking are told in one line before the output, never as a refusal.
+    if (!note.empty()) {
+        auto* object = std::get_if<Json::Object>(&result.value);
+        const auto text = object ? object->find("text") : Json::Object::iterator{};
+        if (object && text != object->end() && std::holds_alternative<std::string>(text->second.value)) {
+            const std::string& output = text->second.string();
+            Json parsed;
+            bool structured = false;
+            if (!output.empty() && output.front() == '{') {
+                try { parsed = Json::parse(output); structured = std::holds_alternative<Json::Object>(parsed.value); }
+                catch (const std::exception&) {}
+            }
+            if (structured) {
+                // output=json stays one parseable object; the note becomes its "note" field.
+                std::string line = note;
+                while (!line.empty() && (line.back() == '\n' || line.back() == ']')) line.pop_back();
+                if (line.starts_with("[")) line.erase(0, 1);
+                std::get<Json::Object>(parsed.value)["note"] = line;
+                text->second = parsed.dump() + "\n";
+                if (context.read_evidence) context.read_evidence->resize(first_span);  // the text was re-encoded
+            } else {
+                shift_evidence(note.size());
+                text->second = note + output;
+            }
+        } else if (stream && *stream) (*stream)->prepend_text(std::move(note));
+    }
+    return result;
+}
+
+void TextStream::prepend_text(std::string text) {
+    if (text.empty()) return;
+    if (!parts_.empty() && !parts_.front().spilled) parts_.front().text.insert(0, text);
+    else parts_.insert(parts_.begin(), Part{std::move(text), 0, 0, false});
 }
 
 void TextStream::add_text(std::string text) {
@@ -6962,26 +8669,56 @@ int64_t default_request_timeout_ms(const std::string& name, const Json& argument
 Json run_backend_tool(const std::string& name, const Json& arguments,
                       const SearchContext& context, const std::shared_ptr<std::atomic_bool>& cancelled,
                       std::shared_ptr<TextStream>* stream, uint64_t text_limit) {
+    LatencyTrace latency(name);
     // Facades and direct fallbacks share this gate; a refactor cannot race a navigation snapshot.
     std::unique_lock<std::shared_timed_mutex> writer(workspace_operation_mutex(), std::defer_lock);
     std::shared_lock<std::shared_timed_mutex> reader(workspace_operation_mutex(), std::defer_lock);
-    const auto deadline = request_deadline(Clock::now() + std::chrono::milliseconds(
-        bounded(arguments, "timeout_ms", default_request_timeout_ms(name, arguments), 1, 300000)));
-    for (;;) {
-        const bool acquired = is_write_tool(name) ? writer.try_lock_for(std::chrono::milliseconds(10))
-                                                 : reader.try_lock_for(std::chrono::milliseconds(10));
-        if (acquired) break;
-        if (cancelled && cancelled->load()) throw std::runtime_error("request cancelled while waiting for workspace access");
-        if (Clock::now() >= deadline) throw std::runtime_error("request timed out waiting for workspace access");
+    // Normalize before the deadline: an alias decides which default timeout applies, and a rejected argument must be
+    // a usage refusal raised here rather than one escaping from run_unlocked.
+    Json parsed;
+    // index reads no arguments: its tree walk keeps its own day-long deadline, so a time limit would be accepted and
+    //   then ignored. Refuse it before any work (src-audit finding 73).
+    if (name == "index" && arguments.get("timeout_ms"))
+        throw UsageError("index has no time limit option; --timeout-ms does not apply to shgrep index");
+    try {
+        parsed = name == "index" ? Json(Json::Object{}) : contracts::normalize_arguments(name, arguments);
+    } catch (const UsageError&) {
+        throw;
+    } catch (const std::exception& e) {
+        throw UsageError(e.what());
     }
+    const auto deadline = request_deadline(Clock::now() + std::chrono::milliseconds(
+        bounded(parsed, "timeout_ms", default_request_timeout_ms(name, parsed), 1, 300000)));
+    const bool write = is_write_tool(name);
+    for (bool acquired = false;;) {
+        if (cancelled && cancelled->load()) {
+            latency.mark("workspace wait cancelled");
+            throw std::runtime_error("request cancelled while waiting for workspace access");
+        }
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            latency.mark("workspace wait timed out");
+            throw std::runtime_error("request timed out waiting for workspace access");
+        }
+        if (acquired) break;
+        const auto until = std::min(deadline, now + std::chrono::milliseconds(10));
+        acquired = write ? writer.try_lock_until(until) : reader.try_lock_until(until);
+    }
+    latency.mark("wait for workspace access");
     const RequestDeadline request(deadline);
     SearchContext request_context = context;
-    request_context.record_user_reads = !is_write_tool(name);
+    request_context.record_user_reads = !write;
     try {
         // "index" is CLI-only and never advertised, so it has no contract entry; MCP calls cannot reach it because
         // tools/call checks tool_available first. It reads no arguments, only the context's roots.
-        const Json parsed = name == "index" ? Json(Json::Object{}) : contracts::normalize_arguments(name, arguments);
-        return run_unlocked(name, parsed, request_context, cancelled, stream, text_limit);
+        if (name == "search" || name == "search_bytes" || name == "find_files" || name == "investigate" ||
+            name == "list_dir" || name == "index")
+            global_ignore_revision();
+        Json result = run_unlocked(name, parsed, request_context, cancelled, stream, text_limit);
+        if (name == "search" && text(parsed, "operation") == "text" && !parsed.get("queries"))
+            add_related_identifier_hits(result, parsed, request_context, cancelled);
+        latency.mark("validate and run backend");
+        return result;
     }
     catch (const IndexWarmingFailure& e) {
         throw IndexWarmingFailure(lsp_failure_banner(e.what(), "No semantic result was returned; retry with a larger timeout_ms"),
@@ -7001,6 +8738,21 @@ namespace {
 std::string shignore_notice(const SearchContext& context) {
     if (context.read_only || context.allowed_roots.empty() || workspace_too_broad(context)) return {};
     const fs::path path = fs::absolute(context.allowed_roots.front()).lexically_normal() / L".shignore";
+    // Rules are read up to 1 MiB, as for every ignore file; a rule is any line that is not blank or a # comment.
+    std::string text;
+#if defined(__linux__)
+    // O_CREAT creates it when missing; O_NOFOLLOW opens a link itself, which the regular-file check then refuses.
+    try {
+        auto directory = posix_fs::open_directory(fs::absolute(context.allowed_roots.front()).lexically_normal());
+        int file;
+        do { file = openat(directory.value, ".shignore", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_CREAT, 0644); }
+        while (file < 0 && errno == EINTR);
+        if (file < 0) return {};
+        posix_fs::Descriptor opened(file);
+        if (!posix_fs::metadata(file).regular()) return {};
+        text = posix_fs::read_all(file, 1 << 20);
+    } catch (const std::runtime_error&) { return {}; }
+#else
     // OPEN_ALWAYS creates it when missing; FILE_FLAG_OPEN_REPARSE_POINT opens a link itself, which is then refused.
     Handle file(CreateFileW(long_path(path.wstring()).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -7009,11 +8761,11 @@ std::string shignore_notice(const SearchContext& context) {
     if (!GetFileInformationByHandle(file.h, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
         return {};
-    // Rules are read up to 1 MiB, as for every ignore file; a rule is any line that is not blank or a # comment.
-    std::string text(static_cast<size_t>(std::min<uint64_t>((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, 1 << 20)), '\0');
+    text.resize(static_cast<size_t>(std::min<uint64_t>((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, 1 << 20)));
     DWORD got = 0;
     if (!text.empty() && !ReadFile(file.h, text.data(), static_cast<DWORD>(text.size()), &got, nullptr)) return {};
     text.resize(got);
+#endif
     if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
     for (size_t pos = 0; pos < text.size();) {
         const size_t eol = std::min(text.find('\n', pos), text.size());
@@ -7023,7 +8775,7 @@ std::string shignore_notice(const SearchContext& context) {
         pos = eol + 1;
     }
     std::string display;
-    try_utf8(path.wstring(), display);
+    try_utf8(path_text(path), display);
     return failure_banner("SHGREP NOTICE", display + " is empty. Optional: list the folders and files shgrep should skip in "
                           "search, file listing and its index, one per line in .gitignore syntax (for example build/ or "
                           "third_party/); it overrides .gitignore and .ignore", "Everything works without it");
@@ -7034,14 +8786,626 @@ std::string health_notice(const SearchContext& context) {
     // Index status is not reported here: it goes to the index log (index_log), never into tool results. Optional
     // ranking services are checked only by ranked searches. Missing language servers are not reported at session
     // start: lsp_language_notice names one after a tool result shows the model files it would handle (#101).
-    return shignore_notice(context);
+    //
+    // An empty .shignore is a setting, not a health problem. Reporting it here wrapped it in the "tell the user before
+    // continuing" banner, so every trial spent a paragraph announcing it and one answer carried it as a tooling note
+    // (measured 2026-11-22). The hint stays in the CLI usage text and in .shignore's own documentation.
+    (void)context;
+    return {};
 }
 
 namespace {
+void append_query_text(std::string& output, std::string_view text, size_t budget) {
+    if (text.size() <= budget) {
+        output += text;
+        return;
+    }
+    constexpr std::string_view note = "[query output clipped]\n";
+    size_t end = budget - note.size() - 1;
+    if (const size_t newline = text.rfind('\n', end - 1); newline != std::string_view::npos) {
+        end = newline + 1;
+    } else {
+        while (end && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80) --end;
+    }
+    output.append(text.substr(0, end));
+    if (!output.ends_with('\n')) output += '\n';
+    output += note;
+}
+
+Json run_search_batch(const Json& arguments, const SearchContext& context,
+                      const std::shared_ptr<std::atomic_bool>& cancelled) {
+    static const std::set<std::string> request_fields{"queries", "operation", "timeout_ms", "max_output_bytes",
+        "exhaustive", "intent", "path", "include", "exclude", "mode", "case_insensitive", "word", "context_lines",
+        "max_results", "output"};
+    static const char* defaults[] = {"intent", "path", "include", "exclude", "mode", "case_insensitive", "word",
+        "context_lines", "max_results", "output"};
+    for (const auto& [key, value] : arguments.object()) {
+        (void)value;
+        if (!request_fields.contains(key))
+            throw UsageError("unknown top-level field for search queries: " + key +
+                "; accepted: queries, intent, path, include, exclude, mode, case_insensitive, word, context_lines, "
+                "max_results, output, timeout_ms, max_output_bytes, exhaustive");
+    }
+    if (text(arguments, "operation", "text") != "text")
+        throw UsageError("search queries require operation=text");
+    const auto& queries = arguments.get("queries")->array();
+    if (queries.empty() || queries.size() > 8) throw UsageError("search queries must contain 1-8 items");
+    const bool exhaustive = boolean(arguments, "exhaustive", false);
+    const auto deadline = request_deadline(Clock::time_point::max());
+    // Keep all sections inline at the ordinary MCP offload threshold. Reserve room for section labels
+    // and the message for queries that could not start. A broad query cannot consume another's share.
+    // Direct batches share the offload threshold less 2 KiB, room for notes the tool layer adds (MCP offloads search
+    // batches only above offload_text_bytes): at 16 KiB two queries got 8 KiB each and the agent searched again for
+    // the rest (Harbor after-crash-1); a turn costs more than the bytes it would have returned (arXiv 2610.15093).
+    const size_t batch_bytes = context.direct_file_tools ? offload_text_bytes - 2048 : offload_text_bytes;
+    const size_t query_budget = (batch_bytes - 256) / queries.size();
+    const auto scan_budget = static_cast<int64_t>(query_budget);
+    SearchContext batch_context = context;
+    batch_context.require_intent = false;  // The per-query gate enforces the policy.
+    // Every query is prepared and passes the intent gate before the first scan (src-audit finding 65): a refusal of
+    //   query 2 used to arrive after query 1 had run, so the corrected retry paid that scan again. A preparation
+    //   failure that is not a usage error stays that query's "Error:" section, as before.
+    struct Prepared {
+        Json query;
+        std::string note, error;
+        bool failed = false;
+    };
+    std::vector<Prepared> prepared(queries.size());
+    for (size_t at = 0; at < queries.size(); ++at) {
+        try {
+            Json query = queries[at];
+            auto& fields = std::get<Json::Object>(query.value);
+            for (const char* key : defaults)
+                if (!fields.contains(key))
+                    if (const Json* value = arguments.get(key)) fields.emplace(key, *value);
+            fields["operation"] = "text";
+            if (exhaustive) fields["exhaustive"] = true;
+            // The gate below consumes exhaustive, so whether this query asked for every match is read first.
+            const auto own_scan = fields.find("exhaustive");
+            const bool every_match = own_scan != fields.end() && std::holds_alternative<bool>(own_scan->second.value) &&
+                                     own_scan->second.boolean();
+            std::string policy_note;
+            query = gate_plain_text_search(std::move(query), context, &policy_note);
+            auto& gated = std::get<Json::Object>(query.value);
+            // exhaustive asks for every match: it defaults to the query's whole range, and the byte budget still bounds it.
+            // A max_results above the batch's 100 is used as 100 and said so, not refused: the listing allows up to
+            //   10000 for one search, and the refusal cost a request (Harbor multi-step-1, shgrep task 004: max_results
+            //   1000 failed both queries of the batch). The query byte budget bounds the reply either way.
+            uint32_t query_results = every_match ? 100 : 8;
+            if (const Json* asked = query.get("max_results");
+                asked && std::holds_alternative<int64_t>(asked->value) && asked->integer() > 100) {
+                policy_note += "[max_results " + std::to_string(asked->integer()) +
+                               " is above the batch limit of 100 per query; 100 used]\n";
+                query_results = 100;
+            } else {
+                query_results = bounded(query, "max_results", query_results, 1, 100);
+            }
+            gated["max_results"] = static_cast<int64_t>(query_results);
+            // One file full of incidental matches must not spend a query's whole byte budget. Without intent the
+            // order is scan order, so a file like AnimationPlayer.cpp ("resize", 8 hunks) pushed the file that
+            // answers the question past the budget and the agent paid a second search to find it (measured
+            // 2026-11-22: 8 hunks from one file, 6 extra calls, 114k extra tokens). 3 per file matches what the
+            // ranked path already returns, and leaves the query budget for other files. exhaustive asks for every
+            // match, so it has no per-file default: with 3, exhaustive shadowSampler_ still hid most of the one file
+            // that answered the question (Harbor turns-fix-1, task 001).
+            if (!gated.contains("max_matches_per_file") && !every_match) gated["max_matches_per_file"] = int64_t{3};
+            gated["max_output_bytes"] = scan_budget;
+            gated["max_line_bytes"] = int64_t{context.direct_file_tools ? 1024 : 240};
+            if (const Json* timeout = arguments.get("timeout_ms")) gated["timeout_ms"] = *timeout;
+            prepared[at].query = std::move(query);
+            prepared[at].note = std::move(policy_note);
+        } catch (const UsageError& error) {
+            throw UsageError("[query " + std::to_string(at + 1) + "] " + error.what());
+        } catch (const std::runtime_error& error) {
+            prepared[at].error = error.what();
+            prepared[at].failed = true;
+        }
+    }
+    std::string output;
+    bool partial = false, timed_out = false;
+    size_t completed = 0, index = 0;
+    for (; index < queries.size(); ++index) {
+        if (cancelled->load()) throw std::runtime_error("search batch cancelled");
+        if (Clock::now() >= deadline) { timed_out = true; break; }
+        output += "[query " + std::to_string(index + 1) + "]\n";
+        if (prepared[index].failed) {
+            append_query_text(output, "Error: " + prepared[index].error + "\n", query_budget);
+            partial = true;
+            continue;
+        }
+        try {
+            const Json& query = prepared[index].query;
+            Json result = run_unlocked("search", query, batch_context, cancelled, nullptr, 0, true);
+            add_related_identifier_hits(result, query, batch_context, cancelled);
+            const auto& status = result.object().at("summary").object().at("status").string();
+            partial |= status != "complete";
+            timed_out = status == "timeout";
+            if (const Json* reply = result.get("text"))
+                append_query_text(output, prepared[index].note + reply->string(), query_budget);
+            else {
+                output += prepared[index].note;
+                output += result.dump() + "\n";
+            }
+            ++completed;
+        } catch (const UsageError& error) {
+            // A malformed query is the caller's to fix, not a failed partial result: send it to the usage banner with
+            // the query number instead of downgrading it to "Error:" text under status=partial.
+            throw UsageError("[query " + std::to_string(index + 1) + "] " + error.what());
+        } catch (const std::runtime_error& error) {
+            if (cancelled->load()) throw;
+            append_query_text(output, std::string("Error: ") + error.what() + "\n", query_budget);
+            partial = true;
+            timed_out = Clock::now() >= deadline;
+        }
+        if (timed_out) { ++index; break; }
+    }
+    if (cancelled->load()) throw std::runtime_error("search batch cancelled");
+    if (index < queries.size())
+        output += "[batch timed out; queries " + std::to_string(index + 1) + "-" +
+                  std::to_string(queries.size()) + " were not run]\n";
+    if (!completed && !timed_out) throw std::runtime_error(output);
+    return Json::Object{{"text", std::move(output)}, {"summary", Json::Object{
+        {"status", timed_out ? "timeout" : partial ? "partial" : "complete"}}}};
+}
+
+// CONTRACT: a meaning search whose model or index is not ready answers with keyword results, never with nothing (an
+//   empty "not ready" reply made agents rephrase and retry). The intent's words (3+ characters, stop words dropped, at
+//   most 12) become one case-insensitive alternation, ranked by BM25 alone for the intent; the reply starts with
+//   index_status warming (retry later) or unavailable (the failure banner says why), and output=json carries both as
+//   fields. An intent without a usable word rethrows the original failure.
+Json meaning_keyword_fallback(const Json& arguments, const SearchContext& context,
+                              const std::shared_ptr<std::atomic_bool>& cancelled, const MeaningUnavailable& unavailable) {
+    const std::string question = text(arguments, "intent");
+    static const std::set<std::string> stop_words{"the", "and", "for", "are", "was", "were", "where", "what", "which",
+        "who", "why", "how", "when", "does", "did", "with", "from", "into", "that", "this", "these", "those", "its",
+        "their", "there", "then", "than", "all", "any", "can", "not", "but", "has", "have", "had", "use", "used", "uses",
+        "using", "code", "file", "files", "function", "method", "class", "find", "show", "get", "gets"};
+    std::string pattern;
+    std::set<std::string> words;
+    for (size_t i = 0; i < question.size();) {
+        const auto word_char = [&](size_t at) {
+            const unsigned char c = static_cast<unsigned char>(question[at]);
+            return std::isalnum(c) || c == '_';
+        };
+        if (!word_char(i)) { ++i; continue; }
+        size_t end = i;
+        while (end < question.size() && word_char(end)) ++end;
+        const std::string word = question.substr(i, end - i);
+        i = end;
+        std::string folded = word;
+        for (char& c : folded) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (folded.size() < 3 || stop_words.contains(folded) || words.size() >= 12 || !words.insert(folded).second)
+            continue;
+        pattern += (pattern.empty() ? "" : "|") + word;  // letters, digits and '_' only: safe in a regex
+    }
+    if (pattern.empty()) throw unavailable;
+    const bool json_output = text(arguments, "output") == "json";
+    Json::Object query{{"operation", "text"}, {"pattern", pattern}, {"intent", question}, {"case_insensitive", true}};
+    query["max_results"] = static_cast<int64_t>(bounded(arguments, "max_results", 10, 1, 1000));
+    if (const Json* path = arguments.get("path"); path && std::holds_alternative<std::string>(path->value) &&
+        !path->string().empty()) query.emplace("path", *path);
+    if (const Json* timeout = arguments.get("timeout_ms")) query.emplace("timeout_ms", *timeout);
+    if (json_output) query.emplace("output", "json");
+    SearchContext keyword = context;
+    keyword.keyword_only = true;
+    keyword.require_intent = false;
+    Json result = run_unlocked("search", Json(std::move(query)), keyword, cancelled, nullptr, 0);
+    const std::string status = unavailable.warming ? "warming" : "unavailable";
+    std::string reason = unavailable.what();
+    while (!reason.empty() && (reason.back() == '.' || reason.back() == ' ')) reason.pop_back();
+    auto* object = std::get_if<Json::Object>(&result.value);
+    const auto output = object ? object->find("text") : Json::Object::iterator{};
+    if (!object || output == object->end() || !std::holds_alternative<std::string>(output->second.value)) return result;
+    if (json_output) {
+        try {
+            Json parsed = Json::parse(output->second.string());
+            if (auto* fields = std::get_if<Json::Object>(&parsed.value)) {
+                fields->emplace("index_status", status);
+                fields->emplace("note", reason + "; keyword results for the intent's words instead of meaning ranking");
+                output->second = parsed.dump() + "\n";
+                return result;
+            }
+        } catch (const std::exception&) {}
+    }
+    output->second = "[index_status: " + status + ". " + reason + ". Keyword results below: hunks with the intent's "
+        "words (" + pattern + "), ranked by BM25." + (unavailable.warming ? " Retry search_by_meaning in a minute." : "") +
+        "]\n" + output->second.string();
+    return result;
+}
+
+// CONTRACT: investigate returns the evidence for a task in words in one call: keywords from the question run one
+//   ranked search, and its best hunks (with their enclosing blocks) come back together. It saves the agent's turns;
+//   a follow-up read is still a separate call.
+// Folder diversity for the ranked search that investigate runs: a request-scoped switch, so plain search keeps its
+// exact order and no tool field is exposed for it (AdaGReS, arXiv 2512.25052).
+// Episode memory (The Missing Complement, arXiv 2609.20050): a hunk already returned is not returned again. The
+// shgrep server is one process per case, so this set is that episode.
+std::mutex& pack_memory_mutex() {
+    static std::mutex value;
+    return value;
+}
+std::set<std::string>& pack_memory() {
+    static std::set<std::string> value;
+    return value;
+}
+// The key observed.hpp files a read under: the path below its root with '/' separators (files.cpp Target::relative).
+//   Search output shows Windows paths with '\', so without this no read ever matched a hunk on Windows.
+std::string observed_path(std::string display) {
+#if defined(_WIN32)
+    std::replace(display.begin(), display.end(), '\\', '/');
+#endif
+    return display;
+}
+
+thread_local MeaningQuery* investigate_query = nullptr;
+struct FolderDiversityScope {
+    MeaningQuery* previous = investigate_query;
+    explicit FolderDiversityScope(MeaningQuery& query) { investigate_query = &query; }
+    ~FolderDiversityScope() { investigate_query = previous; }
+};
+
+Json investigate_tool(const Json& arguments, const SearchContext& context,
+                      const std::shared_ptr<std::atomic_bool>& cancelled) {
+    // SWE-agent's viewer (arXiv 2405.15793) and RepoNavigator's single tool (arXiv 2512.20957): a window around a
+    // cited line returns through the same tool, so the model does not fall back to read_file.
+    const std::string view = text(arguments, "view");
+    if (!view.empty()) {
+        std::string path = view;
+        int64_t line = 1;
+        if (const auto colon = view.rfind(':'); colon != std::string::npos) {
+            const std::string number = view.substr(colon + 1);
+            if (!number.empty() && number.find_first_not_of("0123456789") == std::string::npos) {
+                line = std::stoll(number);
+                path = view.substr(0, colon);
+            }
+        }
+        if (line < 1) line = 1;
+        Json view_arguments{Json::Object{{std::string("path"), path},
+                                         {std::string("offset"), std::max<int64_t>(1, line - 30)},
+                                         {std::string("limit"), int64_t{60}}}};
+        return run_unlocked("read_file", view_arguments, context, cancelled);
+    }
+    const std::string question = text(arguments, "question");
+    const std::string callers = text(arguments, "callers");
+    const bool has_question = question.find_first_not_of(" \t\r\n") != std::string::npos;
+    if (!has_question && callers.empty())
+        throw UsageError("question is required: the task in words, or callers: <symbol> for its call sites");
+    const auto limit = static_cast<size_t>(bounded(arguments, "max_output_bytes", 8000, 512, 1048576));
+    const auto finish_pack = [&](std::string& pack) {
+        constexpr uint64_t episode_budget = 24000;
+        const uint64_t spent = observed::bytes() + std::min(pack.size(), limit);
+        if (spent > episode_budget)
+            pack += "\n[episode budget spent: " + std::to_string(spent) + " of " + std::to_string(episode_budget) +
+                    " bytes; prefer view=\"path:line\" or expand=\"path\" over more searches]\n";
+        pack += "\n[pack_bytes " + std::to_string(pack.size()) + "]\n";
+        bool complete = pack.size() <= limit;
+        if (!complete) {
+            constexpr std::string_view notice = "\n[pack cut at max_output_bytes]\n";
+            size_t cut = limit - notice.size();
+            while (cut && (static_cast<unsigned char>(pack[cut]) & 0xc0) == 0x80) --cut;
+            pack.resize(cut);
+            pack += notice;
+        }
+        observed::add_bytes(pack.size());
+        return complete;
+    };
+    const auto caller_sites = [&](const std::string& path) {
+        Json::Object lsp_arguments{{"name_path", callers}};
+        if (!path.empty()) lsp_arguments.emplace("path", path);
+        const Json query(std::move(lsp_arguments));
+        Json response;
+        std::string label = "callers of ";
+        try { response = lsp_query("incoming_calls", query, context, cancelled); }
+        catch (const LspFailure& failure) {
+            if ((cancelled && cancelled->load()) || Clock::now() >= request_deadline(Clock::time_point::max()) ||
+                std::string_view(failure.what()).find("callHierarchyProvider") == std::string_view::npos)
+                throw;
+            response = lsp_query("references", query, context, cancelled);
+            label = "references (call hierarchy unavailable) to ";
+        }
+        auto& object = std::get<Json::Object>(response.value);
+        auto& rows = std::get<Json::Array>(object.at("results").value);
+        if (rows.size() > 10) {
+            rows.resize(10);
+            object["omitted_results"] = true;
+        }
+        return label + callers + ":\n" + response.dump() + "\n";
+    };
+    if (!has_question) {
+        std::string sites = caller_sites(text(arguments, "path_filter"));
+        finish_pack(sites);
+        return Json::Object{{"text", std::move(sites)}};
+    }
+    static const std::set<std::string> stop_words{
+        "a", "an", "and", "are", "as", "at", "be", "by", "can", "change", "changes", "did", "do", "does", "for", "from", "get",
+        "gets", "going", "happen", "happens", "how", "in", "into", "is", "it", "its", "kind", "like", "make",
+        "makes", "need", "needs", "of", "on", "or", "out", "over", "should", "space", "take", "takes", "than",
+        "that", "the", "their", "then", "there", "these", "they", "this", "to", "under", "use", "used", "using",
+        "via", "was", "way", "ways", "were", "what", "when", "where", "which", "while", "who", "why", "with",
+        "would", "run", "runs"};
+    std::vector<std::string> terms, identifiers;
+    bool enumerating = false;
+    std::string word;
+    const auto keep = [&] {
+        std::string lower = word;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        enumerating = enumerating || lower == "every" || lower == "all" || lower == "list" || lower == "each";
+        if (word.size() >= 3 && !stop_words.contains(lower)) {
+            if (terms.size() < 8 && std::find(terms.begin(), terms.end(), lower) == terms.end())
+                terms.push_back(lower);
+            // Preserve spelled-out code names, as the built-in rg workflow does.
+            // Ordinary sentence capitalization alone does not make a word a code name.
+            const bool mixed_case = word.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 1) != std::string::npos &&
+                                    word.find_first_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos;
+            if ((mixed_case || word.find('_') != std::string::npos) && identifiers.size() < 8 &&
+                std::find(identifiers.begin(), identifiers.end(), word) == identifiers.end())
+                identifiers.push_back(word);
+        }
+        word.clear();
+    };
+    for (const char c : question) {
+        const auto u = static_cast<unsigned char>(c);
+        if ((u < 128 && std::isalnum(u) != 0) || c == '_') word.push_back(c);
+        else if (!word.empty()) keep();
+    }
+    if (!word.empty()) keep();
+    if (terms.empty()) throw UsageError("question has no word of 3+ characters to search for");
+    std::string pattern;
+    for (const auto& term : terms) {
+        if (!pattern.empty()) pattern += "|";
+        pattern += term;
+    }
+    // SparseRead (arXiv 2608.22237): a bounded pack first, and one explicit refinement step for a file it named.
+    const std::string expand = text(arguments, "expand");
+    const bool widening = !expand.empty();
+    const std::string path_filter = widening ? expand : text(arguments, "path_filter");
+    // An enumeration question ("every", "all", "list") needs breadth, not depth: the pack must name the sites so the
+    // model does not pay one read_file per candidate. Depth questions keep the 8-hunk pack.
+    Json::Object search{{std::string("operation"), std::string("text")},
+                        {std::string("pattern"), pattern}, {std::string("intent"), question},
+                        {std::string("output"), std::string("lines")}, {std::string("line_numbers"), true},
+                        {std::string("max_results"),
+                         static_cast<int64_t>(bounded(arguments, "max_results", enumerating ? 16 : 8, 1, 200))},
+                        {std::string("max_matches_per_file"),
+                         static_cast<int64_t>(bounded(arguments, "max_matches_per_file", widening ? 8 : 2, 1, 20))}};
+    if (!path_filter.empty()) search.emplace("path_filter", path_filter);
+    MeaningQuery meaning_query;
+    const auto run_search = [&] {
+        const FolderDiversityScope diversity(meaning_query);
+        return run_unlocked("search", Json(search), context, cancelled);
+    };
+    bool exact_names = !identifiers.empty() && !enumerating && !widening;
+    Json hits;
+    if (exact_names) {
+        std::string exact = R"(\b(?:)";
+        for (size_t i = 0; i < identifiers.size(); ++i) {
+            if (i) exact += '|';
+            exact += identifiers[i];
+        }
+        exact += R"()\b)";
+        search["pattern"] = exact;
+        search["case_insensitive"] = false;
+        hits = run_search();
+        const Json* summary = hits.get("summary");
+        if (summary && text(*summary, "status") == "complete" &&
+            summary->get("matches_found")->integer() == 0) {
+            exact_names = false;
+            search["pattern"] = pattern;
+            search.erase("case_insensitive");
+        } else pattern = std::move(exact);
+    }
+    if (!exact_names) hits = run_search();
+    const Json* found = hits.get("text");
+    const std::string raw = found ? found->string() : std::string();
+    // The scan still owns paths and boundaries even when a hunk has no enclosing symbol.
+    const std::string preamble = text(hits, "evidence_notes");
+    std::vector<std::pair<std::string, std::string>> blocks;
+    if (const Json* evidence = hits.get("evidence_blocks"))
+        for (const auto& block : evidence->array())
+            blocks.emplace_back(text(block, "path"), text(block, "text"));
+    std::string body;
+    std::string first_unit_path;
+    std::string first_unit_name;
+    size_t fresh = 0, repeated = 0;
+    std::vector<std::string> delivered_keys;
+    std::map<std::string, std::string> current_revisions;
+    if (blocks.empty()) {
+        body = raw;
+    } else {
+        std::vector<std::string> order;
+        std::vector<std::pair<std::string, std::pair<int64_t, int64_t>>> units;
+        std::map<std::string, std::string> grouped;
+        const auto line_range = [](const std::string& header) {
+            if (!header.starts_with("[in ")) return std::pair<int64_t, int64_t>{0, 0};
+            const auto at = header.find("| lines ");
+            if (at == std::string::npos) return std::pair<int64_t, int64_t>{0, 0};
+            size_t index = at + 8;
+            int64_t first = 0, last = 0;
+            while (index < header.size() && std::isdigit(static_cast<unsigned char>(header[index])) != 0)
+                first = first * 10 + (header[index++] - '0');
+            if (index < header.size() && header[index] == '-') ++index;
+            while (index < header.size() && std::isdigit(static_cast<unsigned char>(header[index])) != 0)
+                last = last * 10 + (header[index++] - '0');
+            return std::pair<int64_t, int64_t>{first, last ? last : first};
+        };
+        // File-first selection: a pack that spends its hunks on second matches of two files can never name the fifth
+        // file, which is exactly the rank MRR@5 asks about. One hunk per file first, then the deferred repeats.
+        std::vector<const std::pair<std::string, std::string>*> ordered;
+        {
+            std::set<std::string> first_seen;
+            std::vector<const std::pair<std::string, std::string>*> repeats;
+            for (const auto& block : blocks) {
+                if (first_seen.insert(block.first).second) ordered.push_back(&block);
+                else repeats.push_back(&block);
+            }
+            ordered.insert(ordered.end(), repeats.begin(), repeats.end());
+        }
+        for (const auto* entry : ordered) {
+            const auto& hunk_path = entry->first;
+            const auto& hunk_text = entry->second;
+            const std::string header = hunk_text.substr(0, hunk_text.find('\n'));
+            const auto [first_line, last_line] = line_range(header);
+            const std::string key = hunk_path + "\n" + source_text_digest(hunk_text);
+            bool already_shown = false;
+            if (!widening) {
+                {
+                    std::lock_guard lock(pack_memory_mutex());
+                    already_shown = pack_memory().contains(key);
+                }
+                if (!already_shown && first_line > 0) {
+                    const std::string seen = observed::seen_revision(observed_path(hunk_path), first_line, last_line);
+                    if (!seen.empty()) {
+                        auto [revision, inserted] = current_revisions.try_emplace(hunk_path);
+                        if (inserted) {
+                            try { revision->second = read_source_text(context, hunk_path).sha256; }
+                            catch (const std::exception&) {
+                                if (cancelled && cancelled->load()) throw;
+                            }
+                        }
+                        already_shown = revision->second == seen;
+                    }
+                }
+            }
+            if (already_shown) {
+                ++repeated;
+                continue;
+            }
+            delivered_keys.push_back(key);
+            ++fresh;
+            if (!grouped.contains(hunk_path)) order.push_back(hunk_path);
+            if (first_line > 0 && units.size() < 3) {
+                units.emplace_back(hunk_path, std::pair<int64_t, int64_t>{first_line, last_line});
+                if (first_unit_name.empty()) {
+                    // "[in void DeferredRenderer::Resize(...) | lines 3044-3052]" -> DeferredRenderer::Resize
+                    const std::string after_in = header.size() > 4 ? header.substr(4) : header;
+                    const auto paren = after_in.find('(');
+                    const auto boundary = after_in.find(" | lines");
+                    if (paren != std::string::npos && (boundary == std::string::npos || paren < boundary)) {
+                        const std::string signature = after_in.substr(0, paren);
+                        const auto space = signature.find_last_of(" \t*&");
+                        first_unit_path = hunk_path;
+                        first_unit_name = space == std::string::npos ? signature : signature.substr(space + 1);
+                    }
+                }
+            }
+            grouped[hunk_path] += hunk_text;
+        }
+        if (fresh == 0) {
+            body = "[all " + std::to_string(repeated) + " hunks were returned earlier in this session; use "
+                   "view=\"path:line\" for a window or expand=\"path\" for that file's hunks]\n";
+        } else {
+            // Candidate targets first: the pack is cut from the end at max_output_bytes, so the cheapest and most
+            // useful lines (every file the ranking named, at its best line) must not sit behind the hunks. The dense
+            // ranking is merged in as well: the keyword pattern cannot name a file whose words differ from the
+            // question, and that is exactly the query the meaning index answers (heavy_eval MRR@5 0.77 vs 0.23).
+            {
+                std::set<std::string> listed;
+                for (const auto& block : blocks) {
+                    if (listed.size() >= 10 || !listed.insert(block.first).second) continue;
+                    const std::string header = block.second.substr(0, block.second.find('\n'));
+                    const auto [first_line, last_line] = line_range(header);
+                    // The label comes with the candidate: naming the symbol is what saves the follow-up read, and it
+                    // costs a few dozen bytes against a 60-line window.
+                    std::string label;
+                    const auto in_at = header.find("[in ");
+                    if (in_at != std::string::npos) {
+                        const std::string after = header.substr(in_at + 4);
+                        label = after.substr(0, after.find(" | lines"));
+                        if (label.size() > 90) label.resize(90);
+                    }
+                    // Give the actual match's line, which can be far from the enclosing declaration.
+                    std::string match_line, code;
+                    for (size_t at = 0; at < block.second.size();) {
+                        const size_t end = block.second.find('\n', at);
+                        const std::string line = block.second.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                        at = end == std::string::npos ? block.second.size() : end + 1;
+                        const auto colon = line.find(':');
+                        if (colon == std::string::npos || colon == 0 || colon > 19 ||
+                            line.find_first_not_of("0123456789") != colon)
+                            continue;
+                        match_line = line.substr(0, colon);
+                        const auto start = line.find_first_not_of(" \t", colon + 1);
+                        if (start != std::string::npos) code = line.substr(start);
+                        if (code.size() > 110) code.resize(110);
+                        break;
+                    }
+                    if (match_line.empty() && first_line > 0) match_line = std::to_string(first_line);
+                    body += "candidate: " + block.first + (match_line.empty() ? std::string() : ":" + match_line) +
+                            (label.empty() ? std::string() : " " + label) + "\n";
+                    if (!code.empty()) body += "  | " + code + "\n";
+                }
+                if (!exact_names && embed_built() && !context.keyword_only && listed.size() < 10 && meaning_index_ready(context)) {
+                    try {
+                        Json::Object meaning{{std::string("operation"), std::string("meaning")},
+                                             {std::string("intent"), question},
+                                             {std::string("max_results"), int64_t{10}},
+                                             {std::string("timeout_ms"), int64_t{1000}}};
+                        std::vector<std::string> paths;
+                        meaning_search(Json(std::move(meaning)), context, cancelled, &meaning_query, &paths);
+                        for (const auto& path : paths) {
+                            if (listed.size() == 10) break;
+                            if (listed.insert(path).second) body += "candidate: " + path + "\n";
+                        }
+                    } catch (const std::exception&) {
+                        // A meaning index that is still building must not fail the keyword pack.
+                    }
+                }
+            }
+            for (const auto& hunk_path : order) body += hunk_path + "\n" + grouped[hunk_path];
+            if (!units.empty()) {
+                // Coarse-to-fine targets (RepoNav 2609.08355, CodeStruct 2604.05407): the enclosing unit of each
+                // file, named so the agent can pull it whole without another search.
+                for (const auto& [unit_path, span] : units)
+                    body += "unit: " + unit_path + " lines " + std::to_string(span.first) + "-" +
+                            std::to_string(span.second) + "\n";
+                body += ">> Next: investigate {view: \"path:line\"} for a 60-line window, or {expand: \"path\"} "
+                        "for that file's hunks\n";
+            }
+            if (repeated)
+                body += "[SKIPPED " + std::to_string(repeated) + " hunk(s) already returned earlier]\n";
+        }
+    }
+    std::string pack = "question: " + question + "\nterms: " + pattern + "\n" +
+                       (widening ? "expanded: " + expand + "\n" : std::string()) + preamble + body;
+    if (!callers.empty()) {
+        // LocAgent's graph hop (arXiv 2503.09089): a symbol's call sites come back in the same observation, so the
+        // model can state whether a path is reachable instead of assuming it is.
+        try {
+            pack += "\n" + caller_sites(path_filter);
+        } catch (const std::exception& e) {
+            pack += "\n[callers failed: " + std::string(e.what()) + "]\n";
+        }
+    }
+    if (!exact_names && callers.empty() && !first_unit_name.empty()) {
+        // Inactive code is the classic wrong answer (arXiv 2610.38800): the top unit's reference count is fetched
+        // automatically, so the model never has to remember to ask and "unreferenced" is stated, not inferred.
+        try {
+            Json::Object reference_arguments{{std::string("name_path"), first_unit_name},
+                                             {std::string("path"), first_unit_path},
+                                             {std::string("timeout_ms"), int64_t{3000}}};
+            const Json references = lsp_query("references", Json(std::move(reference_arguments)), context, cancelled);
+            std::string sites = references.dump();
+            if (sites.size() > 600) {
+                sites.resize(600);
+                sites += "\n[reference output truncated; use lsp.find_referencing_symbols for all results]";
+            }
+            pack += "\nreferences to " + first_unit_name + " (" + first_unit_path + "):\n" + sites;
+        } catch (const std::exception& e) {
+            pack += "\n[references to " + first_unit_name + " unavailable: " + std::string(e.what()) + "]\n";
+        }
+    }
+    const bool complete = finish_pack(pack);
+    if (complete && !arguments.get("max_output_bytes")) {
+        std::lock_guard lock(pack_memory_mutex());
+        pack_memory().insert(delivered_keys.begin(), delivered_keys.end());
+    }
+    return Json::Object{{std::string("text"), std::move(pack)}};
+}
+
 // CONTRACT: the caller holds the workspace gate (run_tool), so fallbacks may run nested searches here.
 Json run_unlocked(const std::string& name, const Json& arguments, const SearchContext& context,
                   const std::shared_ptr<std::atomic_bool>& cancelled, std::shared_ptr<TextStream>* text_stream,
-                  uint64_t text_limit) {
+                  uint64_t text_limit, bool grep_lines) {
     if (is_file_tool(name)) return run_file_tool(name, arguments, context, cancelled);
     if (name == "find_files") {
         reject_unknown_arguments(name, arguments);
@@ -7078,10 +9442,11 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             if (arguments.get(key)) throw std::runtime_error(std::string(key) + " requires find_files operation=symbols or lsp");
     }
     if (name == "search") {
+        if (arguments.get("queries")) return run_search_batch(arguments, context, cancelled);
         reject_unknown_arguments(name, arguments);
         const std::string operation = text(arguments, "operation", "symbols");
         if (operation == "text") {
-            for (const char* key : {"name_path", "include_body", "full_lines", "include_info", "include_kinds", "exclude_kinds", "depth", "substring_matching", "line", "column", "include_declaration"})
+            for (const char* key : {"name_path", "include_body", "full_lines", "include_info", "include_kinds", "exclude_kinds", "depth", "substring_matching", "line", "column", "include_declaration", "direction", "target"})
                 if (arguments.get(key)) throw std::runtime_error(std::string(key) + " is only supported by LSP navigation");
             const bool exhaustive_text = boolean(arguments, "exhaustive", false);
             if (exhaustive_text && text(arguments, "intent").find_first_not_of(" \t\r\n") != std::string::npos)
@@ -7106,15 +9471,21 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             }
             if (const Json* output = arguments.get("output"); output && output->string() != "lines" && output->string() != "json")
                 throw std::runtime_error("operation=meaning output must be lines or json");
-            return meaning_search(arguments, context, cancelled);
+            try {
+                return meaning_search(arguments, context, cancelled);
+            } catch (const MeaningUnavailable& unavailable) {
+                return meaning_keyword_fallback(arguments, context, cancelled, unavailable);
+            }
         }
         if (operation != "text") {
             if (operation != "symbols" && operation != "definition" && operation != "references" && operation != "declaration" &&
-                operation != "type_definition" && operation != "implementation" && operation != "hover")
+                operation != "type_definition" && operation != "implementation" && operation != "hover" &&
+                operation != "incoming_calls" && operation != "outgoing_calls" && operation != "trace_flow")
                 throw std::runtime_error("unknown search operation");
             static const std::set<std::string> navigation_args{
                 "operation", "path", "name_path", "pattern", "patterns", "include_body", "full_lines", "substring_matching",
-                "line", "column", "include_declaration", "timeout_ms", "include_info", "include_kinds", "exclude_kinds", "depth", "allow_text_fallback"};
+                "line", "column", "include_declaration", "timeout_ms", "include_info", "include_kinds", "exclude_kinds", "depth",
+                "direction", "target", "allow_text_fallback"};
             for (const auto& [key, value] : arguments.object()) {
                 (void)value;
                 if (!navigation_args.contains(key))
@@ -7130,16 +9501,22 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             }
         }
     }
+    if (name == "investigate") return investigate_tool(arguments, context, cancelled);
     // CONTRACT: CLI only (`shgrep index`); tool_list never offers it, so MCP clients cannot reach it.
     if (name == "index") return build_index(context, cancelled);
     if (name != "search" && name != "search_bytes" && name != "find_files") throw std::runtime_error("unknown tool");
     Request r = parse_request(name, arguments, context);
+    // Implicit batch context permits a small whole block while showing two neighboring lines.
+    if (grep_lines && !r.context_explicit) r.before_lines = r.after_lines = 2;
     // CONTRACT: an intent turns on keyword ranking of the findings (hunks, best first, capped per file); without one
     //   the search returns every finding in scan order, exactly as before.
     const std::string intent = name == "search" ? text(arguments, "intent") : std::string();
     const bool ranking = intent.find_first_not_of(" \t\r\n") != std::string::npos;
+    // Hidden debug switch: the ranking report line (ranker, weights, candidate counts). Off by default: it was 12% of
+    // search output in the 2026-11 agent runs and no agent used it.
+    const bool debug = name == "search" && boolean(arguments, "debug", false);
     const uint32_t requested_results = r.max_results, requested_per_file = r.max_per_file;
-    const size_t requested_output = r.max_output;
+    size_t requested_output = r.max_output;
     // CONTRACT (#89): ranked files and count output rank by the same hunks as line output. The scan collects lines;
     //   the ranking step lists each file once, in the order of its best hunk, and count shows its matching lines.
     const std::string requested_output_mode = r.output;
@@ -7160,17 +9537,37 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
     std::unique_ptr<Ranker> ranker;
     if (ranking) ranker = std::make_unique<Ranker>(intent);
     if (ranked_file_list) ranker->set_per_file(1);  // one hunk per file: the returned hunks name distinct files
-    // GPU build (#87): ranked search always mixes in meaning scores from the model; its failures fail the search.
-    if (ranking && embed_built()) ranker->set_dense(meaning_hunk_scorer(intent, context, control.deadline), meaning_weight());
+    else if (ranking && requested_per_file != UINT32_MAX)
+        // An explicit per-file limit is the ranked cap, higher or lower, in every toolset: it only lowered the cap
+        // before, and only for direct tools, so max_matches_per_file 20 and 30 still showed 3 hunks a file and the
+        // agent searched again (Harbor turns-fix-1, repl task 002). Each hunk costs at least one match.
+        ranker->set_per_file(requested_per_file);
+    if (ranking && investigate_query) ranker->set_folder_diversity(true);
+    // CONTRACT: an explicit max_results above the ranked default (SHGREP_RANK_RETURN, 10) returns up to that many hunks,
+    //   at most max_ranked_hunks. It used to be applied only after ranking had kept 10, so max_results 50 and 100
+    //   still returned 10 and the agent searched again (Harbor after-crash-1: 6 searches in one task, each "showing
+    //   10 of N"). Without max_output_bytes the raised reply is held to ranked_inline_bytes, best hunks first, so it
+    //   stays inline below the offload limit instead of being saved to a file (inline delivery keeps accuracy:
+    //   arXiv 2605.15184, 2610.26836).
+    constexpr uint32_t max_ranked_hunks = 100;
+    constexpr size_t ranked_context_hunks = 10;  // the ranked default return; later hunks drop context (see below)
+    constexpr size_t ranked_inline_bytes = offload_text_bytes - 2048;
+    if (ranking && requested_results != UINT32_MAX && requested_results > 0) {
+        ranker->raise_return_limit(std::min(requested_results, max_ranked_hunks));
+        if (requested_results > 10 && requested_output == SIZE_MAX) requested_output = ranked_inline_bytes;
+    }
+    // GPU build (#87): use meaning scores when ready; a warming index keeps keyword results usable.
+    // Other model failures still fail the search.
+    if (ranking && embed_built() && !context.keyword_only)
+        ranker->set_dense(meaning_hunk_scorer(intent, context, control.deadline, investigate_query), meaning_weight_for(intent));
     const int64_t began = ticks();
     std::shared_ptr<const Database> database;
     if (!r.file_only) database = compiled_database(r, context);
     const int64_t compiled = ticks();
     std::vector<std::pair<fs::path, std::wstring>> roots;
     for (const auto& allowed : context.allowed_roots) {
-        Handle h(CreateFileW(absolute_long_path(allowed).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
-        if (!h) throw std::runtime_error("configured root unavailable: " + utf8(allowed.wstring()));
+        Handle h(open_root_directory(path_text(allowed)));
+        if (!h) throw std::runtime_error("configured root unavailable: " + utf8(path_text(allowed)));
         roots.emplace_back(allowed, final_path(h.h));
     }
     struct Selected { fs::path raw; std::wstring final; std::shared_ptr<Handle> handle; };
@@ -7179,29 +9576,42 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
     std::vector<NamedFile> named_files;
     for (const auto& raw : r.roots) {
         // The listing handle itself is validated and then walked (WalkRoot::handle).
-        auto h = std::make_shared<Handle>(open_root_directory(raw.wstring()));
-        if (!*h) throw std::runtime_error("requested root unavailable: " + utf8(raw.wstring()));
+        auto h = std::make_shared<Handle>(open_root_directory(path_text(raw)));
+        if (!*h) throw std::runtime_error("requested root unavailable: " + utf8(path_text(raw)));
+#if defined(__linux__)
+        bool directory_root = false;
+        try { directory_root = posix_fs::metadata(h->h).directory(); }
+        catch (const std::runtime_error&) {
+            throw std::runtime_error("cannot inspect requested root: " + utf8(path_text(raw)));
+        }
+#else
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(h->h, &info))
-            throw std::runtime_error("cannot inspect requested root: " + utf8(raw.wstring()));
+            throw std::runtime_error("cannot inspect requested root: " + utf8(path_text(raw)));
+        const bool directory_root = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#endif
         std::wstring final = final_path(h->h);
         bool allowed = false;
         for (const auto& root : roots) if (inside(final, root.second)) { allowed = true; break; }
         if (!allowed) throw std::runtime_error("requested root is outside configured roots");
-        if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (!directory_root) {
             if (r.file_only || r.binary) throw std::runtime_error("requested root is not a directory");
             bool directory = false;
-            const SourceText source = source_descriptor(context, utf8(fs::absolute(raw).lexically_normal().wstring()), &directory);
+            const SourceText source = source_descriptor(context, utf8(path_text(fs::absolute(raw).lexically_normal())), &directory);
             if (directory) throw std::runtime_error("requested file changed while resolving roots");
             bool duplicate = false;
             for (const auto& named : named_files)
                 if (same_name(final, named.final.c_str())) { duplicate = true; break; }
             if (duplicate) continue;
-            const std::wstring root_path = source.root.wstring();
-            const std::wstring full = source.path.wstring();
+            const std::wstring root_path = path_text(source.root);
+            const std::wstring full = path_text(source.path);
+#if defined(__linux__)
+            if (full.size() <= root_path.size() || !inside(full, root_path))
+#else
             if (full.size() <= root_path.size() ||
                 CompareStringOrdinal(full.data(), static_cast<int>(root_path.size()), root_path.data(),
                                      static_cast<int>(root_path.size()), TRUE) != CSTR_EQUAL)
+#endif
                 throw std::runtime_error("requested file is outside configured roots");
             std::wstring relative = full.substr(root_path.size());
             while (!relative.empty() && (relative.front() == L'\\' || relative.front() == L'/')) relative.erase(0, 1);
@@ -7227,7 +9637,7 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
     for (auto& candidate : selected) {
         bool covered = false;
         for (const auto& prior : walk_roots) if (inside(candidate.final, prior.final)) { covered = true; break; }
-        if (!covered) walk_roots.push_back({fs::absolute(candidate.raw).lexically_normal().wstring(), std::move(candidate.final),
+        if (!covered) walk_roots.push_back({path_text(fs::absolute(candidate.raw).lexically_normal()), std::move(candidate.final),
                                             std::move(candidate.handle)});
     }
     // CONTRACT: the workspace's .shgrep directory (the pattern cache) is never walked, whatever hidden or
@@ -7236,7 +9646,7 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         const std::wstring cache_parent = join_path(roots.front().second, cache_directory_name);
         const auto exclude_cache = [&](const WalkRoot& root) {
             if (cache_parent.size() <= root.final.size() || !inside(cache_parent, root.final)) return;
-            const size_t skip = root.final.size() + (root.final.back() == L'\\' ? 0 : 1);
+            const size_t skip = root.final.size() + (root.final.back() == native_separator ? 0 : 1);
             r.excluded_directories.push_back(join_path(root.path, std::wstring_view(cache_parent).substr(skip)));
         };
         for (const auto& root : walk_roots) exclude_cache(root);
@@ -7261,12 +9671,10 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
     const size_t content_budget = r.max_output > 1024 ? r.max_output - 768 : r.max_output / 2;
     // PERF: one worker per logical processor across all processor groups, by the owner's decision.
     // Concurrent MCP requests each get their own full pool.
-    const DWORD processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     // PERF: measured 12/18/24 workers on a 12-thread CPU with a warm cache: more workers than logical
     // processors did not hide open latency and was up to 6 ms slower.
     const unsigned worker_override = env_workers();
-    const unsigned worker_count = worker_override ? worker_override
-                                  : processors == 0 ? 1u : static_cast<unsigned>(processors);
+    const unsigned worker_count = worker_override ? worker_override : index_workers();
     std::vector<WorkerProfile> profiles(r.profile ? worker_count : 0);
     std::vector<std::unique_ptr<Worker>> workers;
     for (unsigned i = 0; i < worker_count; ++i) {
@@ -7301,8 +9709,10 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         for (const auto& root : walk_roots) consider(root.final);
         for (const auto& named : named_files) consider(named.final);
         if (!ambiguous && owner < roots.size()) {
-            std::wstring lexical = fs::absolute(roots[owner].first).lexically_normal().wstring();
+            std::wstring lexical = path_text(fs::absolute(roots[owner].first).lexically_normal());
+#if defined(_WIN32)
             std::replace(lexical.begin(), lexical.end(), L'/', L'\\');
+#endif
             const std::wstring canonical = roots[owner].second;
             std::wstring canonical_plain = canonical;
             if (canonical_plain.starts_with(L"\\\\?\\UNC\\"))
@@ -7310,17 +9720,19 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             else if (canonical_plain.starts_with(L"\\\\?\\"))
                 canonical_plain.erase(0, 4);
             const auto represented = [&](std::wstring path) {
+#if defined(_WIN32)
                 std::replace(path.begin(), path.end(), L'/', L'\\');
+#endif
                 return inside(path, lexical) || inside(path, canonical) || inside(path, canonical_plain);
             };
             const bool all_represented =
                 std::all_of(walk_roots.begin(), walk_roots.end(), [&](const WalkRoot& root) { return represented(root.path); }) &&
                 std::all_of(named_files.begin(), named_files.end(), [&](const NamedFile& named) {
-                    return represented(named.source.path.wstring());
+                    return represented(path_text(named.source.path));
                 });
             if (all_represented && try_utf8(lexical, relative_root)) {
                 const auto add_prefix = [&](std::wstring prefix) {
-                    if (!prefix.empty() && prefix.back() != L'\\' && prefix.back() != L'/') prefix.push_back(L'\\');
+                    if (!prefix.empty() && prefix.back() != L'\\' && prefix.back() != L'/') prefix.push_back(native_separator);
                     if (!prefix.empty()) relative_prefixes.push_back(std::move(prefix));
                 };
                 add_prefix(lexical);
@@ -7334,6 +9746,8 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
     std::vector<IndexUse> index_uses;
     std::vector<std::unique_ptr<SnapshotFilter>> snapshot_filters;
     std::string index_note;
+    if (ranking && r.index_requested && boolean(arguments, "index", false))
+        index_note = "[index not used: ranked search walks the selected paths]\n";
     std::vector<WalkRoot> plain_roots = walk_roots;
     if (r.use_index) index_note = prepare_index(r, context, control, plain_roots, index_uses, snapshot_filters);
     const ScanShared shared{r, database.get(), control, out, memory, content_budget, relative_prefixes, context};
@@ -7341,7 +9755,7 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
     // Skip their equivalent paths in directory walks and indexed candidates.
     std::vector<std::wstring> named_paths;
     for (const auto& named : named_files) {
-        named_paths.push_back(named.source.path.wstring());
+        named_paths.push_back(path_text(named.source.path));
         named_paths.push_back(named.final);
         for (const auto& root : walk_roots) {
             if (!inside(named.final, root.final) || named.final.size() <= root.final.size()) continue;
@@ -7360,8 +9774,8 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         scoped.scope_file = true;
         scoped.use_index = false;
         const ScanShared file_shared{scoped, database.get(), control, out, memory, content_budget, relative_prefixes, context};
-        const FileVisitor visit_named = [&](unsigned index, HANDLE directory, std::wstring_view name,
-                                             const std::wstring& path, uint64_t listed_size, uint64_t) {
+        const FileVisitor visit_named = [&](unsigned index, native_io::File directory, std::wstring_view name,
+                                             const std::wstring& path, uint64_t listed_size, uint64_t, uint64_t) {
             try { scan_file(file_shared, *workers[index], directory, name, path, listed_size); }
             catch (const fs::filesystem_error&) { ++out.errors; }
         };
@@ -7369,10 +9783,10 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
              profiles.empty() ? nullptr : profiles.data());
         if (out.failure) std::rethrow_exception(out.failure);
     }
-    const FileVisitor visit = [&](unsigned index, HANDLE directory, std::wstring_view name, const std::wstring& path,
-                                  uint64_t listed_size, uint64_t listed_write_time) {
+    const FileVisitor visit = [&](unsigned index, native_io::File directory, std::wstring_view name, const std::wstring& path,
+                                  uint64_t listed_size, uint64_t listed_write_time, uint64_t listed_change_time) {
         for (const auto& named : named_paths) if (same_name(path, named.c_str())) return;
-        if (!snapshot_filters.empty() && snapshot_skips(snapshot_filters, path, listed_size, listed_write_time)) return;
+        if (!snapshot_filters.empty() && snapshot_skips(snapshot_filters, path, listed_size, listed_write_time, listed_change_time)) return;
         try { scan_file(shared, *workers[index], directory, name, path, listed_size); }
         catch (const fs::filesystem_error&) { ++out.errors; }
     };
@@ -7456,8 +9870,24 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
     for (const auto& item : results)
         if (const Json* path = item.get("path"); path && std::holds_alternative<std::string>(path->value))
             lsp_note_listed_file(path->string());
+    // A shown file's current text by its display path (relative to the first root, or absolute), read again after the
+    //   scan for the enclosing blocks of its hits. nullopt for a file over 4 MiB, outside the roots or not text: its
+    //   hits are then returned as the scan printed them.
+    const auto read_display_source = [&](const std::string& display) -> std::optional<SourceText> {
+        try {
+            const fs::path full = relative_prefixes.empty() ? native_path(display)
+                                                            : native_path(relative_root) / native_path(display);
+            std::error_code size_error;
+            const auto size = fs::file_size(full, size_error);
+            if (size_error || size > (4u << 20)) return std::nullopt;
+            return read_source_text(context, utf8(path_text(full)));
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    };
     Json rank_report;
     std::string rank_note;  // told to the reader when ranking returned fewer hunks than it found or ran without the reranker
+    std::string more_hits;  // ranked line output: the matched lines of hunks the ranking did not show, by file
     if (ranker) {
         // CONTRACT: ranking orders hunks of the text output (groups between "--" separators, or nearby matched lines
         //   when there are none) or groups of json results with overlapping context. The returned groups keep their
@@ -7467,6 +9897,7 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             uint64_t first = 0, last = 0, end = 0;  // lines (0 = unknown); end: raw context end of a json group
             uint32_t units = 0;
             std::vector<size_t> items;  // json results in this group
+            std::vector<uint64_t> matched_lines;  // text output: numbers of the matched lines, ascending
         };
         std::vector<Piece> pieces;
         if (text_output) {
@@ -7528,6 +9959,7 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
                     piece.text.append(line);
                     piece.code.append(code);
                     piece.units += matched;
+                    if (matched && number) piece.matched_lines.push_back(number);
                 }
                 close();
             }
@@ -7579,8 +10011,89 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         std::vector<RankCandidate> rank_candidates;
         rank_candidates.reserve(pieces.size());
         for (const auto& piece : pieces) rank_candidates.push_back({piece.path, piece.first, piece.last, piece.code});
-        const std::vector<Ranked> ranked = ranker->rank(rank_candidates, cancelled);
+        std::string meaning_warming;
+        const std::vector<Ranked> ranked = [&] {
+            try {
+                return ranker->rank(rank_candidates, cancelled);
+            } catch (const MeaningUnavailable& unavailable) {
+                if (!unavailable.warming) throw;
+                post_check(true);
+                meaning_warming = unavailable.what();
+                ranker->set_dense({}, 0.0);
+                return ranker->rank(rank_candidates, cancelled);
+            }
+        }();
         post_check(true);
+        // CONTRACT: ranked line output ends with the matched lines it did not show, one line each, grouped by file:
+        //   first the files it showed hunks from, in rank order, then the other files in scan order; at most
+        //   more_hits_lines lines and more_hits_bytes bytes (a quarter of an explicit output budget), then a count of
+        //   the rest. The best hunks keep their code; every other match costs one line, as rg prints it. The per-file
+        //   cap (3) and the return limit (10) used to hide them behind a count, and in all 4 tasks of Harbor
+        //   turns-fix-1 the agent searched again for them. Agents that reach the right file pick the wrong function in
+        //   44-58% of misses when hits arrive as a flat list (RepoNav, arXiv 2609.08355); the file's other hits under
+        //   it show those siblings. investigate builds its own evidence pack and keeps it.
+        // more_listed/more_omitted: the matched lines that list holds and leaves out, for the note below.
+        bool more_built = false;
+        size_t more_listed = 0, more_omitted = 0;
+        if (text_output && !ranked_file_list && r.output == "lines" && r.line && !investigate_query &&
+            ranked.size() < pieces.size()) {
+            constexpr size_t more_hits_lines = 60, more_hit_line_bytes = 200;
+            const size_t more_hits_bytes = std::min<size_t>(4096, requested_output == SIZE_MAX ? SIZE_MAX : requested_output / 4);
+            std::vector<char> picked(pieces.size(), 0);
+            std::vector<std::string_view> file_order;
+            std::set<std::string_view> ordered;
+            for (const auto& pick : ranked) {
+                picked[pick.index] = 1;
+                if (ordered.insert(pieces[pick.index].path).second) file_order.push_back(pieces[pick.index].path);
+            }
+            for (const auto& piece : pieces)
+                if (ordered.insert(piece.path).second) file_order.push_back(piece.path);
+            std::map<std::string_view, std::vector<size_t>> hidden;
+            for (size_t i = 0; i < pieces.size(); ++i)
+                if (!picked[i]) hidden[pieces[i].path].push_back(i);
+            std::string list;
+            size_t listed = 0, omitted = 0;
+            for (const std::string_view file : file_order) {
+                const auto found = hidden.find(file);
+                if (found == hidden.end()) continue;
+                bool header = false;
+                for (const size_t index : found->second) {
+                    const std::string_view text = pieces[index].text;
+                    for (size_t pos = 0; pos < text.size();) {
+                        post_check();
+                        const size_t newline = text.find('\n', pos);
+                        const size_t next = newline == std::string_view::npos ? text.size() : newline + 1;
+                        const std::string_view line = text.substr(pos, next - pos);
+                        pos = next;
+                        // Matched lines are path:N:text; context lines (path-N-text) are left out.
+                        if (line.size() <= file.size() || !line.starts_with(file) || line[file.size()] != ':') continue;
+                        std::string_view rest = line.substr(file.size() + 1);
+                        size_t digits = 0;
+                        while (digits < rest.size() && digits < 19 && rest[digits] >= '0' && rest[digits] <= '9') ++digits;
+                        if (!digits || digits >= rest.size() || rest[digits] != ':') continue;
+                        while (!rest.empty() && (rest.back() == '\n' || rest.back() == '\r')) rest.remove_suffix(1);
+                        if (rest.size() > more_hit_line_bytes) {
+                            size_t cut = more_hit_line_bytes;  // never inside a UTF-8 sequence
+                            while (cut > 0 && (static_cast<unsigned char>(rest[cut]) & 0xC0) == 0x80) --cut;
+                            rest = rest.substr(0, cut);
+                        }
+                        const size_t cost = (header ? 0 : file.size() + 1) + rest.size() + 1;
+                        if (listed == more_hits_lines || list.size() + cost > more_hits_bytes) { ++omitted; continue; }
+                        if (!header) { list.append(file); list += '\n'; header = true; }
+                        list.append(rest);
+                        list += '\n';
+                        ++listed;
+                    }
+                }
+            }
+            if (listed || omitted) {
+                more_hits = listed ? "[other matches, one line each; read_file shows their code:]\n" + list : std::string();
+                if (omitted) more_hits += "[" + std::to_string(omitted) + " more matches not listed]\n";
+            }
+            more_built = true;
+            more_listed = listed;
+            more_omitted = omitted;
+        }
         size_t matching_files = 0;  // ranked files/count output: files with at least one hunk
         if (ranked_file_list) {
             // Counts cover every hunk of a file, not only the returned one (grep -c: matching lines). With several
@@ -7600,9 +10113,68 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         } else if (text_output) {
             std::vector<TextBlock> kept_blocks;
             kept_blocks.reserve(ranked.size());
-            for (const auto& pick : ranked) {
-                Piece& piece = pieces[pick.index];
-                kept_blocks.push_back(TextBlock{piece.path, std::move(piece.text), std::max<uint32_t>(piece.units, 1)});
+            if (r.output == "lines" && r.line && !r.block) {
+                // Each hunk is led by its enclosing block, and the best small blocks are shown whole
+                // (CONTRACT at add_hit_symbols). This is answer-shaped output for every toolset, not only compact.
+                std::vector<RankedHunk> hunks;
+                hunks.reserve(ranked.size());
+                for (const auto& pick : ranked) {
+                    Piece& piece = pieces[pick.index];
+                    hunks.push_back(RankedHunk{piece.path, std::move(piece.text), std::move(piece.matched_lines),
+                                               std::max<uint32_t>(piece.units, 1)});
+                }
+                std::map<std::string, std::string> hit_revisions;  // display path -> sha256 of the bytes read below
+                const auto read_hit_file = [&](const std::string& display) -> std::optional<std::string> {
+                    // Large, unreadable or non-text files keep their plain hunks (read_display_source).
+                    std::optional<SourceText> source = read_display_source(display);
+                    if (!source) return std::nullopt;
+                    hit_revisions[display] = source->sha256;
+                    return std::move(source->text);
+                };
+                const size_t body_budget = grep_lines ? requested_output / std::max<size_t>(1, std::min(hunks.size(), hit_body_hunks))
+                                                      : SIZE_MAX;
+                // investigate keeps its own memory of delivered hunks (pack_memory keys of whole hunks), so its scan
+                //   shows every block it found.
+                std::function<bool(const std::string&, const std::string&, uint64_t, uint64_t)> shown_before;
+                if (!investigate_query)
+                    shown_before = [&](const std::string& key, const std::string& path, uint64_t first, uint64_t last) {
+                        {
+                            std::lock_guard lock(pack_memory_mutex());
+                            if (pack_memory().contains(relative_root + "\n" + key)) return true;
+                        }
+                        // A read of this process covered the whole block at the revision just read (repl fs.read_file
+                        //   and read_file record their lines in observed.hpp), as investigate checks for its hunks.
+                        const std::string seen = observed::seen_revision(observed_path(path), static_cast<int64_t>(first),
+                                                                         static_cast<int64_t>(last));
+                        const auto revision = hit_revisions.find(path);
+                        return !seen.empty() && revision != hit_revisions.end() && revision->second == seen;
+                    };
+                // The nearby-blocks line is for the search tool; investigate builds its own evidence pack.
+                // Context lines set to 0 ask for matched lines only, so no block is shown whole then.
+                const bool zero_context = r.context_explicit && r.before_lines == 0 && r.after_lines == 0;
+                const bool whole_blocks = investigate_query ? !r.context_explicit : !zero_context;
+                add_hit_symbols(hunks, whole_blocks, investigate_query ? pack_whole_blocks : search_whole_blocks,
+                                read_hit_file, [&] { post_check(); }, body_budget, shown_before, !investigate_query);
+                // CONTRACT: hunks past the first ranked_context_hunks (reached when max_results raises the ranked
+                //   return) keep their lead line and matched lines only, unless the request sets context lines. The
+                //   reply keeps its byte cap and names more of the requested matches. Why: in Harbor turns-fix-3
+                //   (shgrep, code-mode-002) max_results 100 filled the cap with 2-line context around low-ranked hits,
+                //   reported "showing 60 of 105 matching hunks" and still left 25 matches not listed.
+                if (!r.context_explicit)
+                    for (size_t i = ranked_context_hunks; i < hunks.size(); ++i) {
+                        std::string compact = matched_lines_only(hunks[i].text, hunks[i].path);
+                        if (!compact.empty()) hunks[i].text = std::move(compact);
+                    }
+                for (auto& hunk : hunks) {
+                    TextBlock block{hunk.path, std::move(hunk.text), hunk.units};
+                    if (!hunk.shown_key.empty()) block.shown_key = relative_root + "\n" + hunk.shown_key;
+                    kept_blocks.push_back(std::move(block));
+                }
+            } else {
+                for (const auto& pick : ranked) {
+                    Piece& piece = pieces[pick.index];
+                    kept_blocks.push_back(TextBlock{piece.path, std::move(piece.text), std::max<uint32_t>(piece.units, 1)});
+                }
             }
             blocks = std::move(kept_blocks);
         } else {
@@ -7612,8 +10184,9 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
                 for (size_t i : pieces[pick.index].items) {
                     Json item = std::move(results[i]);
                     Json::Object ranking{{"rank", static_cast<int64_t>(position + 1)},
-                                         {"keyword_rank", static_cast<int64_t>(pick.keyword_rank + 1)}, {"score", pick.score}};
-                    if (pick.reranked) ranking.emplace("rerank_score", pick.rerank_score);
+                                         {"keyword_rank", static_cast<int64_t>(pick.keyword_rank + 1)},
+                                         {"score", std::round(pick.score * 1000) / 1000}};  // 3 decimals: more is noise
+                    if (pick.reranked) ranking.emplace("rerank_score", std::round(pick.rerank_score * 1000) / 1000);
                     std::get<Json::Object>(item.value).emplace("ranking", std::move(ranking));
                     kept_results.push_back(std::move(item));
                 }
@@ -7622,8 +10195,13 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         }
         rank_report = ranker->report();
         if (const Json* error = rank_report.get("rerank_error"))
-            rank_note = "ranked by BM25 only; the optional reranker that reorders the top hunks is not running (" +
-                        error->string() + ")";
+            rank_note = std::string("kept ") + (text(rank_report, "mode") == "meaning" ? "meaning and BM25" : "BM25") +
+                        " order; reranker: " + error->string();
+        if (!meaning_warming.empty()) {
+            std::get<Json::Object>(rank_report.value).emplace("index_status", "warming");
+            rank_note += std::string(rank_note.empty() ? "" : ". ") +
+                "meaning index warming; keyword ranking used until ready (" + meaning_warming + ")";
+        }
         if (ranked_file_list) {
             if (ranked.size() < matching_files)
                 rank_note += std::string(rank_note.empty() ? "" : ". ") + "showing " + std::to_string(ranked.size()) + " of " +
@@ -7634,14 +10212,31 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             for (const auto& piece : pieces) hunk_files.insert(piece.path);
             rank_note += std::string(rank_note.empty() ? "" : ". ") + "showing " + std::to_string(ranked.size()) + " of " +
                          std::to_string(pieces.size()) + " matching hunks in " + std::to_string(hunk_files.size()) +
-                         (hunk_files.size() == 1 ? " file" : " files") + ", best first for the intent; for every match search "
-                         "again with exhaustive=true and no intent, or narrow path, include or the patterns, or use LSP "
-                         "references, to see the rest";
+                         (hunk_files.size() == 1 ? " file" : " files") + ", best first for the intent";
+            // CONTRACT: the note says where the rest is. Why: Harbor multi-step-1 (repl, tasks 002 and 004): the reply
+            //   listed every other match one line each, but its note said only "showing 10 of 14", and the agent
+            //   searched again with exhaustive=true to be sure it had them all.
+            if (more_built && more_listed && !more_omitted)
+                rank_note += "; every other match is listed below, one line each";
+            else if (more_built && more_omitted)
+                rank_note += "; " + std::to_string(more_listed) + " other matched lines are listed below and " +
+                             std::to_string(more_omitted) + " are not: exhaustive=true lists every match in scan order";
+            // investigate's pack names its own follow-ups (expand, callers), so it gets no search advice here.
+            else if (!investigate_query && ranked.size() < max_ranked_hunks)
+                rank_note += "; max_results (up to " + std::to_string(max_ranked_hunks) + ") returns more hunks, "
+                             "exhaustive=true every match in scan order";
+            else if (!investigate_query)
+                rank_note += "; exhaustive=true lists every match in scan order";
         }
         if (state == "limit")
             rank_note += std::string(rank_note.empty() ? "" : ". ") +
                          "the scan stopped at SHGREP_RANK_SCAN_LIMIT matches, so these are the best of the first matches found; "
                          "narrow path, include or the patterns to rank the rest";
+        // #120: every score was 0, so the order above is the scan's, whatever the note says about ranking.
+        if (pieces.size() > 1 && rank_report.get("unscored"))
+            rank_note += std::string(rank_note.empty() ? "" : ". ") +
+                         "no word of the intent appears in these matches, so they are in scan order; name the code's own "
+                         "words in intent to rank them";
         if (!rank_note.empty()) std::get<Json::Object>(rank_report.value).emplace("note", rank_note);
         r.max_results = requested_results;
         r.max_per_file = requested_per_file;
@@ -7660,7 +10255,10 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             if (block.units > keep) {
                 if (state == "complete") state = allowance < block.units ? "limit" : "per_file_limit";
                 if (!keep) continue;
-                block.text = keep_matched_lines(r, block.text, block.path, keep);
+                const std::string_view header = std::string_view(block.text).substr(0, block.text.find('\n'));
+                const bool whole = header.starts_with("[in ") && header.ends_with(", whole block]");
+                block.text = keep_matched_lines(r, block.text, block.path, keep, whole);
+                if (!whole) block.shown_key.clear();  // only a whole block keeps every line of it
                 block.units = keep;
             }
             used += block.units;
@@ -7684,6 +10282,69 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             limited_results.push_back(std::move(item));
         }
         results = std::move(limited_results);
+    }
+    // CONTRACT (scan-order line output of the direct search tool, without intent): each hit is led by "[in <signature>
+    //   | lines A-B]", the block that encloses it by hit_symbol's heuristic, when that block differs from the lead
+    //   before it in the same file, and by "[outside any block]" when a hit after a lead has none; a hunk with context
+    //   lines gets one lead, from its first matched line (scan_order_leads). Only for at most scan_lead_files files and
+    //   scan_lead_hits matched lines, when no block was spilled, and only if the leads keep the reply within its byte
+    //   budget and inline (below offload_text_bytes) when it was; a file that changed since the scan keeps its plain
+    //   lines. Ranked hunks carry their leads already; the CLI and repl searches are unchanged (direct_file_tools).
+    //   Why: Harbor multi-step-1 (shgrep, task 003): an exhaustive search returned 6 hits of one member without their
+    //   functions, and the agent read 345 lines in 7 windows to name them; builtin named them with one rg regex.
+    // CONTRACT (scan-order whole blocks): with those leads, the enclosing blocks of the first matched lines are shown
+    //   whole in place of their hunk lines, at most hit_body_hunks blocks per reply, each within search_whole_blocks
+    //   and all within whole_block_reply_bytes, also when the request sets context lines (not when it sets them to 0).
+    //   Hits stay in scan order and every hit stays in the reply. When the whole blocks would break the byte budget or
+    //   push an inline reply over offload_text_bytes, the reply gets the leads alone, as before. Why: in multi-step-1
+    //   the agent read the hit functions after 6 of 8 exhaustive shgrep searches, one extra request each.
+    constexpr size_t scan_lead_files = 16;
+    constexpr uint64_t scan_lead_hits = 60;
+    if (!ranker && name == "search" && context.direct_file_tools && text_output && r.output == "lines" && r.line &&
+        !r.block && !r.color && !blocks.empty() && blocks.size() <= scan_lead_files) {
+        uint64_t hits = 0;
+        bool spilled = false;
+        size_t total = 0;
+        for (const auto& block : blocks) {
+            hits += block.units;
+            spilled = spilled || block.spilled;
+            total += block.text.size();
+        }
+        if (!spilled && hits <= scan_lead_hits) {
+            std::vector<std::optional<HitFile>> hit_files(blocks.size());
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                post_check(true);
+                if (block_syntax(blocks[i].path) == BlockSyntax::none) continue;
+                std::optional<SourceText> source = read_display_source(blocks[i].path);
+                if (!source) continue;
+                hit_files[i] = load_hit_file(std::move(source->text), blocks[i].path);
+            }
+            // One attempt with whole blocks, then one with leads only when the whole blocks do not fit.
+            const auto apply_leads = [&](bool whole_blocks) {
+                ScanWholeBlocks budget{whole_blocks ? hit_body_hunks : 0, whole_blocks ? whole_block_reply_bytes : 0};
+                std::vector<std::optional<std::string>> led(blocks.size());
+                size_t led_total = 0;
+                bool any = false;
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    post_check(true);
+                    if (hit_files[i]) led[i] = scan_order_leads(blocks[i].path, blocks[i].text, *hit_files[i],
+                                                                whole_blocks ? &budget : nullptr);
+                    any = any || led[i].has_value();
+                    led_total += led[i] ? led[i]->size() : blocks[i].text.size();
+                }
+                // Leads and whole blocks never cost a hit: they are added only when every hit still fits the budget
+                //   and an inline reply stays inline (1 KiB is left for the notes and footer added below).
+                const bool within_budget = r.max_output == SIZE_MAX || led_total + 1024 <= r.max_output;
+                const bool stays_inline = total + 1024 > offload_text_bytes || led_total + 1024 <= offload_text_bytes;
+                if (!any || led_total == total || !within_budget || !stays_inline) return false;
+                for (size_t i = 0; i < blocks.size(); ++i)
+                    if (led[i]) blocks[i].text = std::move(*led[i]);
+                return true;
+            };
+            // Context lines set to 0 ask for matched lines only: leads, no whole blocks.
+            const bool zero_context = r.context_explicit && r.before_lines == 0 && r.after_lines == 0;
+            if (zero_context || !apply_leads(true)) apply_leads(false);
+        }
     }
     const int64_t ordered = ticks();
     auto elapsed = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count());
@@ -7730,12 +10391,26 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         }
         for (const auto& named : named_files) {
             std::string display;
-            if (try_utf8(named.source.path.wstring(), display)) footer.roots.push_back(std::move(display));
+            if (try_utf8(path_text(named.source.path), display)) footer.roots.push_back(std::move(display));
         }
         // Ranking returns block-mode hunks one per block, so they need the separator the scan put between them.
         const bool separate_files = r.output == "lines" && (r.before_lines || r.after_lines || (ranking && r.block));
-        const bool grouped = r.output == "lines" && !r.binary && !r.file_only;
+        const bool grouped = r.output == "lines" && !r.binary && !r.file_only && !grep_lines;
         const bool single_file = r.scope_file || (named_files.size() == 1 && walk_roots.empty());
+        // CONTRACT: in grouped output a hunk without an enclosing block that follows a hunk of the same file led by
+        //   "[in ...]" gets the lead line "[outside any block]", so its lines never read as part of that block (Harbor
+        //   turns-fix-3 showed "9:#include ..." under "[in struct FrameData | lines 42-166]").
+        const auto block_lead = [](const TextBlock& block) { return !block.spilled && block.text.starts_with("[in "); };
+        const auto outside_lead = [&](size_t i, const TextBlock& block, bool previous_lead) {
+            return grouped && !separate_files && i && block.path == blocks[i - 1].path && previous_lead &&
+                   !block_lead(block);
+        };
+        // Whole blocks of the returned text join the session memory that add_hit_symbols consults.
+        const auto remember_shown_blocks = [&] {
+            std::lock_guard lock(pack_memory_mutex());
+            for (const auto& block : blocks)
+                if (!block.shown_key.empty()) pack_memory().insert(block.shown_key);
+        };
         if (text_stream && out.spill && out.spill->size()) {
             // The same text as the loop below builds (it is the only pass without an output limit), kept as parts: blocks
             // still in memory are moved in, spilled ones are read back by main.cpp while it writes the response.
@@ -7751,12 +10426,15 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             if (!ranking && r.output == "lines") stream->add_text(narrow_hint(blocks, out.found.load()));
             uint64_t units = 0;
             std::string previous_path;
+            bool previous_lead = false;
             for (size_t i = 0; i < blocks.size(); ++i) {
                 post_check();
                 auto& block = blocks[i];
                 if (separate_files && i) stream->add_text("--\n");
                 if (grouped && !single_file && (i == 0 || block.path != previous_path))
                     stream->add_text(painted(r, block.path) + "\n");
+                if (outside_lead(i, block, previous_lead)) stream->add_text("[outside any block]\n");
+                previous_lead = block_lead(block);
                 previous_path = block.path;
                 if (!grouped) {
                     if (block.spilled) stream->add_spilled(block.spill_offset, block.spill_length);
@@ -7788,11 +10466,12 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             if (!profiles.empty()) tail += "[profile " + Json(make_profile()).dump() + "]\n";
             stream->add_text(std::move(tail));
             *text_stream = std::move(stream);
+            remember_shown_blocks();
             return Json::Object{{"access_note", access_note},
                 {"summary", summary(files, out.bytes.load(), out.found.load(), units, errors, skipped_size,
                                     out.skipped_binary.load(), elapsed, state)}};
         }
-        const std::string hint = ranking || r.output != "lines" ? std::string() : narrow_hint(blocks, out.found.load());
+        const std::string hint = ranking || r.output != "lines" || grep_lines ? std::string() : narrow_hint(blocks, out.found.load());
         for (;;) {
             post_check(true);  // each pass rebuilds the whole text
             std::string text;
@@ -7802,37 +10481,56 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             text.reserve(length + 1024 + hint.size());
             text += access_note;
             text += hint;
-            if (ranking) text += "[ranking " + rank_report.dump() + "]\n";
+            if (ranking && debug) text += "[ranking " + rank_report.dump() + "]\n";
             if (!rank_note.empty()) text += "[" + rank_note + "]\n";
-            if (!relative_prefixes.empty() && !blocks.empty()) text += "[paths relative to " + relative_root + "]\n";
+            if (!grep_lines && !relative_prefixes.empty() && !blocks.empty())
+                text += "[paths relative to " + relative_root + "]\n";
+            Json::Array evidence_blocks;
+            std::string evidence_notes;
+            if (investigate_query) evidence_notes = text;
             std::string previous_path;
+            bool previous_lead = false;
             for (size_t i = 0; i < blocks.size(); ++i) {
                 post_check();
                 if (separate_files && i) text += "--\n";
                 if (grouped && !single_file && (i == 0 || blocks[i].path != previous_path))
                     text += painted(r, blocks[i].path) + "\n";
+                const size_t body_start = text.size();
+                if (outside_lead(i, blocks[i], previous_lead)) text += "[outside any block]\n";
+                previous_lead = block_lead(blocks[i]);
                 previous_path = blocks[i].path;
                 if (grouped) {
                     GroupedLines formatter(painted(r, blocks[i].path));
                     text += formatter.append(blocks[i].text, true);
                 } else text += blocks[i].text;
+                if (investigate_query)
+                    evidence_blocks.emplace_back(Json::Object{{"path", blocks[i].path},
+                                                               {"text", text.substr(body_start)}});
                 units += blocks[i].units;
                 // Without an output limit this is the only pass, so the block is not needed again.
                 if (r.max_output == SIZE_MAX) std::string().swap(blocks[i].text);
             }
+            text += more_hits;
             footer.state = state;
             // Selection can retain supporting context without a grep hit; do not claim the scan found nothing.
             footer.returned = ranking && out.found.load() ? std::max<uint64_t>(units, 1) : units;
-            text += render_footer(r, footer, skipped_files);
+            const std::string status_text = render_footer(r, footer, skipped_files, grep_lines);
+            text += status_text;
             text += index_note;
             // PERF: blocks were budgeted while publishing, so this loop rarely drops anything.
             const size_t size = Json::escaped_size(text) + 256;
             if (blocks.empty() || r.max_output == SIZE_MAX || size <= r.max_output) {
                 // CONTRACT: the diagnostic profile is a trailing line, added after the budget check.
                 if (!profiles.empty()) text += "[profile " + Json(make_profile()).dump() + "]\n";
-                return Json::Object{{"text", std::move(text)}, {"access_note", access_note},
+                Json::Object response{{"text", std::move(text)}, {"access_note", access_note},
                     {"summary", summary(files, out.bytes.load(), out.found.load(), units, errors, skipped_size,
                                         out.skipped_binary.load(), elapsed, state)}};
+                if (investigate_query && !evidence_blocks.empty()) {
+                    response.emplace("evidence_blocks", std::move(evidence_blocks));
+                    response.emplace("evidence_notes", evidence_notes + status_text + index_note);
+                }
+                remember_shown_blocks();
+                return response;
             }
             state = "output_limit";
             // A last block that is too large is cut to whole lines rather than dropped, so matches never come back
@@ -7840,7 +10538,10 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             if (blocks.size() == 1) {
                 const size_t own = Json::escaped_size(blocks.front().text);
                 const size_t excess = size - r.max_output + 8;
-                if (own > excess && trim_block(r, blocks.front(), own - excess)) continue;
+                if (own > excess && trim_block(r, blocks.front(), own - excess)) {
+                    blocks.front().shown_key.clear();  // a cut block was not shown whole
+                    continue;
+                }
             }
             blocks.pop_back();
         }
@@ -7874,11 +10575,29 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         // The results were moved into the payload; take them back for the next pass.
         results = std::move(std::get<Json::Array>(std::get<Json::Object>(output.value).at("results").value));
         if (show_selection) { show_selection = false; continue; }
-        if (!skipped_files.empty()) { skipped_files.pop_back(); continue; }
+        size_t excess = size - r.max_output;
+        if (!skipped_files.empty()) {
+            do {
+                post_check();
+                const size_t removed = Json::escaped_size(skipped_files.back().dump()) - 2 + (skipped_files.size() > 1);
+                skipped_files.pop_back();
+                excess -= std::min(excess, removed);
+            } while (excess && !skipped_files.empty());
+            continue;
+        }
         if (results.empty()) throw std::runtime_error("max_output_bytes cannot hold summary");
         state = "output_limit";
-        // The last result is shortened rather than dropped, so matches never come back as an empty list.
-        if (results.size() == 1 && shrink_context(results.front(), size - r.max_output)) continue;
+        if (results.size() > 1) {
+            do {
+                post_check();
+                const size_t removed = Json::escaped_size(results.back().dump());
+                results.pop_back();
+                excess -= std::min(excess, removed - 1);  // Remove the string quotes, then count the comma.
+            } while (excess && results.size() > 1);
+            continue;
+        }
+        // The last result is shortened before it is dropped.
+        if (shrink_context(results.front(), excess)) continue;
         results.pop_back();
     } while (true);
     return output;
@@ -7892,19 +10611,36 @@ Json tool_definitions() {
 }
 
 bool tool_available(const std::string& name, const SearchContext& context) {
+    if (context.repl_only && !context.read_only) return name == "repl";
     if (name == "repl" || name == "lsp") return !context.read_only;
-    if (name == "search" || name == "search_bytes" || name == "find_files") return true;
+    if (name == "search" || name == "search_bytes" || name == "find_files" || name == "investigate") return true;
     return is_file_tool(name) && !(context.read_only && is_write_tool(name));
 }
 
+// CONTRACT: a fixed order, the same on every call: the list sits in the host's cached prompt prefix, and the MCP spec
+//   asks for a deterministic order for that reason. The order is by use, most used first: models pick the first
+//   listed of similar tools in 77-96% of trials (arXiv 2505.18135, 2610.14334), and in the 2026-11 agent runs lsp
+//   (644 calls), read_file (336) and search (250, the most common first call) carried the work while repl had 2 calls.
+//   repl goes last for that reason, after the rarely needed search_bytes.
+//   SHGREP_TOOLSET=compact lists six tools: search, read_file, edit_file, lsp, files, repl. search leads because its
+//   ranked hunks carry their enclosing block, which makes it the cheapest first call; files (the rarely used listing,
+//   metadata and write operations by op) and repl stay last. A read-only session lists search, read_file and files.
 Json tool_list(const SearchContext& context) {
     Json::Array tools;
-    if (!context.read_only) {
-        tools.push_back(lsp_tool_definition());
-        tools.push_back(repl_tool_definition());
+    if (context.repl_only && !context.read_only) return Json::Array{repl_tool_definition(context)};
+    if (context.compact_toolset) {
+        const Json fallbacks = fallback_tool_definitions(context);  // search, read_file, edit_file, files
+        for (const auto& tool : fallbacks.array()) {
+            if (!context.read_only && tool.get("name")->string() == "files") tools.push_back(lsp_tool_definition(true));
+            tools.push_back(tool);
+        }
+        if (!context.read_only) tools.push_back(repl_tool_definition(context));
+        return tools;
     }
+    if (!context.read_only) tools.push_back(lsp_tool_definition());
     const Json fallbacks = fallback_tool_definitions(context);
     for (const auto& tool : fallbacks.array()) tools.push_back(tool);
+    if (!context.read_only) tools.push_back(repl_tool_definition(context));
     return tools;
 }
 }

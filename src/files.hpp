@@ -35,7 +35,7 @@ struct SourceText {
     // file: the same relative spelling would read the first root's copy.
     bool first_root = false;
 };
-SourceText read_source_text(const SearchContext& context, const std::string& path);
+SourceText read_source_text(const SearchContext& context, const std::string& path, std::string* original_bytes = nullptr);
 // The first max_bytes of a file (fewer when it is shorter), opened with the same checks; raw bytes, not decoded.
 std::string read_source_head(const SearchContext& context, const std::string& path, size_t max_bytes);
 std::string source_text_digest(std::string_view text);
@@ -55,12 +55,19 @@ void write_workspace_metadata(const SearchContext& context, const std::filesyste
                               const std::string& bytes);
 // The metadata folder `path` and its missing parents, made with the same checks and no-link traversal.
 void create_workspace_metadata_directory(const SearchContext& context, const std::filesystem::path& path);
-// The metadata folder `path` and its missing parents, made as above and kept from being renamed, removed or replaced
-// by a link (every component held open without delete sharing) until the returned pin is released.
-std::shared_ptr<void> pin_workspace_metadata_directory(const SearchContext& context, const std::filesystem::path& path);
+// Hold metadata directories open for the token's lifetime. Use stable_path in child arguments:
+// Windows keeps the original path pinned; Linux returns /proc/<parent-pid>/fd/<directory-fd>.
+std::shared_ptr<void> pin_workspace_metadata_directory(const SearchContext& context, const std::filesystem::path& path,
+    std::filesystem::path& stable_path);
 // The metadata file `path`, created or emptied, open for writing with the same checks and no-link traversal. The
-// handle is inheritable (for a child process's output) and the caller closes it.
-void* create_workspace_metadata_log(const SearchContext& context, const std::filesystem::path& path);
+// caller owns and closes it. Windows handles are inheritable; Linux descriptors are CLOEXEC:
+// child launch must explicitly duplicate the descriptor onto its output.
+#if defined(__linux__)
+using MetadataLogHandle = int;
+#else
+using MetadataLogHandle = void*;
+#endif
+MetadataLogHandle create_workspace_metadata_log(const SearchContext& context, const std::filesystem::path& path);
 // Resolve metadata without reading source; validates existing paths and all parent handles.
 SourceText source_descriptor(const SearchContext& context, const std::string& path, bool* directory = nullptr,
                              bool allow_missing = false, bool* exists = nullptr);
@@ -71,6 +78,7 @@ struct SourceChange {
     // so the edit cannot rest on a stale read; apply_source_changes then needs no earlier session read of the file.
     // The before-sha256 check at commit still applies.
     bool anchored = false;
+    const std::string* encoded_after = nullptr;
 };
 // Preflight every snapshot, stage replacements and recovery bytes, commit atomically per file.
 // On a later failure, restore committed files when their bytes still match our replacement.

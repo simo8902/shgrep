@@ -704,6 +704,17 @@ Json pack_json(const Json& value, const std::function<void()>& check) {
     // Otherwise decode(encode(x)) could interpret user data as codec instructions.
     return row_envelope(value) || Json::escaped_size(packed.dump(check), check) < Json::escaped_size(value.dump(check), check) ? packed : value;
 }
+std::string pack_json_text(const Json& value, size_t min_savings, const std::function<void()>& check) {
+    row_validate(value, check);
+    std::string packed = RowPack{check}.encode(value).dump(check);
+    if (row_envelope(value)) return packed;
+    std::string plain = value.dump(check);
+    if (packed.size() < plain.size() && plain.size() - packed.size() > min_savings &&
+        Json::escaped_size(packed, check) < Json::escaped_size(plain, check))
+        return packed;
+    return plain;
+}
+
 Json unpack_json(const Json& value) {
     row_validate(value);
     if (!row_envelope(value)) return value;

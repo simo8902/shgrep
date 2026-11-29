@@ -7,6 +7,10 @@
 namespace shgrep {
 // MSBuild evaluation supplies actual Compile and ProjectReference items, including imports and conditions.
 // The pool is used only while its language server's session mutex is held.
+// PERF: a project is evaluated again only when its file, imports or configuration files changed, or when a request's
+//   file has no evaluated owner (a file the saved Compile items never saw). Evaluations are saved under
+//   %LOCALAPPDATA%\shgrep\dotnet-evaluations keyed by content and toolchain, so a new session reuses them; project files
+//   are found once and then followed with a directory watch; the projects last used are reopened at warm-up.
 class DotnetProjects {
 public:
     using Clock = std::chrono::steady_clock;
@@ -25,7 +29,9 @@ public:
                  const Evaluate& evaluate, const std::function<bool(const SourceText&)>& in_profile,
                  const Check& check, const std::shared_ptr<std::atomic_bool>& cancelled,
                  std::chrono::milliseconds idle_timeout, size_t project_budget, Clock::time_point deadline,
-                 bool touch_owners = true);
+                 bool touch_owners = true, const std::string& toolchain = {});
+    // The revision of an evaluated project (its file, imports, SDK and items); empty when it is not catalogued or failed.
+    std::string revision(const std::filesystem::path& project) const;
     bool contains_source(const std::filesystem::path& path) const;
     std::vector<std::string> sources() const;
     bool expire_idle(Clock::time_point now, std::chrono::milliseconds idle_timeout);

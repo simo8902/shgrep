@@ -11,10 +11,12 @@
 #include <mutex>
 #include <thread>
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #if SHGREP_EMBED
 #include "llama.h"
@@ -22,18 +24,33 @@
 
 namespace shgrep {
 #if !SHGREP_EMBED
+#if defined(_WIN32)
+// The GPU build is Windows-only; say so rather than sending a Linux user to a build that does not exist.
+constexpr std::string_view no_meaning_search =
+    "this shgrep build has no meaning search (portable build); use the GPU build for it";
+#else
+constexpr std::string_view no_meaning_search =
+    "this Linux build has no meaning search (GPU embedding is not ported); ranked searches use BM25 only";
+#endif
 bool embed_built() { return false; }
 void start_embedder() {}
+bool embedder_ready() { return false; }
 void embed_finish_loading(std::chrono::milliseconds) {}
-std::string embedder_state() { return "off (portable build: no embedding model)"; }
+std::string embedder_state() { return
+#if defined(_WIN32)
+    "off (portable build: no embedding model)";
+#else
+    "off (Linux build: no GPU embedding)";
+#endif
+}
 size_t embed_dimensions() { return 0; }
 std::string embed_model_identity() { return {}; }
 std::vector<float> embed_query(std::string_view, EmbedClock::time_point, const std::shared_ptr<std::atomic_bool>&) {
-    throw EmbedFailure("this shgrep build has no meaning search (portable build); use the GPU build for it");
+    throw EmbedFailure(std::string(no_meaning_search));
 }
 std::vector<std::vector<float>> embed_documents(const std::vector<EmbedDocument>&, EmbedClock::time_point,
                                                 const std::shared_ptr<std::atomic_bool>&) {
-    throw EmbedFailure("this shgrep build has no meaning search (portable build); use the GPU build for it");
+    throw EmbedFailure(std::string(no_meaning_search));
 }
 #else
 std::string file_sha256(const std::filesystem::path& path);  // files.hpp; declared here to keep this file self-contained
@@ -101,6 +118,39 @@ uint32_t env_number(const wchar_t* name, uint32_t fallback, uint32_t low, uint32
 fs::path model_file(const fs::path& folder) {
     const std::string configured = env_text(L"SHGREP_EMBED_MODEL");
     return configured.empty() ? folder / L"embedding.gguf" : fs::path(widen(configured));
+}
+
+// Prompt format of the model family (research 05: code-specific embedders such as Jina code embeddings 0.5B are
+// trained with their own instruction prefixes). SHGREP_EMBED_PROMPTS: gemma (default; EmbeddingGemma's task and
+// title template), jina-code, or none. SHGREP_EMBED_QUERY_PREFIX and SHGREP_EMBED_DOC_PREFIX override either part.
+// The format is part of the model identity, so vectors saved under another format are not reused.
+struct Prompts {
+    std::string query, document;
+    bool titled = false;  // gemma: "title: <name> | text: <code>"
+};
+const Prompts& prompts() {
+    static const Prompts chosen = [] {
+        const std::string family = env_text(L"SHGREP_EMBED_PROMPTS");
+        Prompts p{"task: code retrieval | query: ", "", true};
+        if (family == "jina-code")
+            p = {"Find the most relevant code snippet given the following query:\n", "Candidate code snippet:\n", false};
+        else if (family == "none") p = {"", "", false};
+        else if (!family.empty() && family != "gemma")
+            throw EmbedFailure("SHGREP_EMBED_PROMPTS must be gemma, jina-code or none");
+        if (const std::string query = env_text(L"SHGREP_EMBED_QUERY_PREFIX"); !query.empty()) p.query = query;
+        if (const std::string document = env_text(L"SHGREP_EMBED_DOC_PREFIX"); !document.empty()) {
+            p.document = document;
+            p.titled = false;
+        }
+        return p;
+    }();
+    return chosen;
+}
+std::string query_text(std::string_view question) { return prompts().query + std::string(question); }
+std::string document_text(const EmbedDocument& document) {
+    const Prompts& p = prompts();
+    if (p.titled) return "title: " + std::string(document.title) + " | text: " + std::string(document.text);
+    return p.document + std::string(document.title) + "\n" + std::string(document.text);
 }
 
 // The llama.cpp C API, resolved from the DLLs at runtime so the rest of shgrep starts without them. Types come from
@@ -364,7 +414,8 @@ void load(Engine& e) {
     std::lock_guard lock(e.mutex);
     e.ready_text = device_text + ", " + description + ", " + std::to_string(e.dimensions) + " dimensions";
     e.identity = std::string(description) + "|" + std::to_string(model_bytes) + "|" + std::to_string(e.dimensions) +
-                 "|sha256=" + weights_sha256;
+                 "|sha256=" + weights_sha256 + "|prompts=" + prompts().query + "|" + prompts().document +
+                 (prompts().titled ? "|titled" : "");
 }
 
 std::vector<int32_t> tokens_of(Engine& e, const std::string& text) {
@@ -481,7 +532,7 @@ void start_embedder() {
         try {
             load(e);
             set_step("first test embedding on the GPU");
-            (void)embed_loaded(e, {"task: code retrieval | query: ready"}, EmbedClock::now() + std::chrono::minutes(5), {});
+            (void)embed_loaded(e, {query_text("ready")}, EmbedClock::now() + std::chrono::minutes(5), {});
         } catch (const std::exception& error) {
             failure = error.what();
         } catch (...) {
@@ -518,6 +569,12 @@ std::string embedder_state() {
     return "unknown";
 }
 
+bool embedder_ready() {
+    auto& e = engine();
+    std::lock_guard lock(e.mutex);
+    return e.state == State::ready;
+}
+
 size_t embed_dimensions() {
     auto& e = engine();
     std::lock_guard lock(e.mutex);
@@ -533,7 +590,7 @@ std::string embed_model_identity() {
 std::vector<float> embed_query(std::string_view question, EmbedClock::time_point deadline,
                                const std::shared_ptr<std::atomic_bool>& cancelled) {
     Engine& e = ready_engine(deadline, cancelled);
-    auto vectors = embed_loaded(e, {"task: code retrieval | query: " + std::string(question)}, deadline, cancelled);
+    auto vectors = embed_loaded(e, {query_text(question)}, deadline, cancelled);
     return std::move(vectors.front());
 }
 
@@ -545,7 +602,7 @@ std::vector<std::vector<float>> embed_documents(const std::vector<EmbedDocument>
     std::vector<std::string> texts;
     texts.reserve(documents.size());
     for (const auto& document : documents)
-        texts.push_back("title: " + std::string(document.title) + " | text: " + std::string(document.text));
+        texts.push_back(document_text(document));
     return embed_loaded(e, texts, deadline, cancelled);
 }
 #endif

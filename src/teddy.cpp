@@ -1,7 +1,9 @@
 #include "teddy.hpp"
 
 #include <immintrin.h>
+#if defined(_MSC_VER)
 #include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -24,7 +26,9 @@ inline uint8_t lower(uint8_t c) { return c >= 'A' && c <= 'Z' ? static_cast<uint
 // Verify one candidate: does literal `lit` occur at text[start]?
 inline bool verify(const Teddy::Literal& lit, bool caseless, const uint8_t* text, size_t size, size_t start) {
     const size_t length = lit.bytes.size();
-    if (length > size - start) return false;
+    // run32/run16 only pass start < size (main loop: pos + bit < pos + 32 <= size; tail: mask cut at left). The first
+    // test keeps size - start from wrapping if a later caller breaks that (#122).
+    if (start > size || length > size - start) return false;
     const auto* want = reinterpret_cast<const uint8_t*>(lit.bytes.data());
     if (!caseless) return std::memcmp(text + start, want, length) == 0;
     for (size_t i = 0; i < length; ++i)

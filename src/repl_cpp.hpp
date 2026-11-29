@@ -1,12 +1,19 @@
 #pragma once
 #include "json.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <iostream>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 // The C ABI keeps allocations and exceptions inside their originating runtime.
 extern "C" const char* shgrep_cpp_bridge(const char* method, const char* arguments);
 
 namespace shgrep::cpp {
+enum class CellResultKind : int { value, string, value_vector };
+
 struct IndexWarmingError : std::runtime_error {
     Json details;
     IndexWarmingError(std::string message, Json value)
@@ -40,13 +47,49 @@ public:
         return values;
     }
     std::string string() const { return data.string(); }
+    operator std::string() const { return data.string(); }
     int64_t integer() const { return data.integer(); }
     bool boolean() const { return data.boolean(); }
-    std::string dump() const { return data.dump(); }
+    // dump(2) and dump(4) indent like nlohmann::json, for printing; dump() stays compact. Agents write dump(2) by habit,
+    //   and a cell that fails to compile costs a round trip.
+    std::string dump(int indent = -1) const {
+        const std::string flat = data.dump();
+        if (indent < 0) return flat;
+        std::string out;
+        out.reserve(flat.size() * 2);
+        int depth = 0;
+        bool quoted = false, escaped = false;
+        const auto line = [&](int level) { out += '\n'; out.append(static_cast<size_t>(level > 0 ? level * indent : 0), ' '); };
+        for (size_t i = 0; i < flat.size(); ++i) {
+            const char c = flat[i];
+            if (quoted) {
+                out += c;
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') quoted = false;
+                continue;
+            }
+            if (c == '"') { quoted = true; out += c; }
+            else if (c == '{' || c == '[') {
+                const char close = c == '{' ? '}' : ']';
+                out += c;
+                if (i + 1 < flat.size() && flat[i + 1] == close) { out += close; ++i; }
+                else line(++depth);
+            }
+            else if (c == '}' || c == ']') { line(--depth); out += c; }
+            else if (c == ',') { out += c; line(depth); }
+            else if (c == ':') out += ": ";
+            else out += c;
+        }
+        return out;
+    }
     size_t size() const {
         if (const auto* a = std::get_if<Json::Array>(&data.value)) return a->size();
         if (const auto* o = std::get_if<Json::Object>(&data.value)) return o->size();
         return data.string().size();
+    }
+    friend std::ostream& operator<<(std::ostream& out, const Value& value) {
+        return out << value.dump();
     }
 };
 inline Value call(const std::string& method, const Json::Object& arguments = {}) {
@@ -75,6 +118,10 @@ struct Lsp {
     SHGREP_CPP_METHOD(lsp, get_symbols_overview)
     SHGREP_CPP_METHOD(lsp, find_symbol)
     SHGREP_CPP_METHOD(lsp, search_by_meaning)
+    SHGREP_CPP_METHOD(lsp, navigate)
+    SHGREP_CPP_METHOD(lsp, find_callers)
+    SHGREP_CPP_METHOD(lsp, find_callees)
+    SHGREP_CPP_METHOD(lsp, trace_flow)
     SHGREP_CPP_METHOD(lsp, find_referencing_symbols)
     SHGREP_CPP_METHOD(lsp, find_implementations)
     SHGREP_CPP_METHOD(lsp, find_declaration)
@@ -114,6 +161,22 @@ struct Fs {
     SHGREP_CPP_METHOD(fs, find_file)
     SHGREP_CPP_METHOD(fs, find_files)
     SHGREP_CPP_METHOD(fs, search_for_pattern)
+    // Alias: agents look for text search as s.fs.search or s.search, the name of the plain search tool.
+    Value search(const Json::Object& arguments = {}) const { return call("fs.search_for_pattern", arguments); }
+    template<class Pattern> requires std::is_convertible_v<const Pattern&, std::string_view>
+    Value search(const Pattern& pattern) const {
+        return search({{"pattern", std::string(std::string_view(pattern))}});
+    }
+    // s.search("Foo", "the task in words"): code searches need intent by default, and the one-argument form had no way
+    //   to pass it (src-audit finding 66).
+    template<class Pattern, class Intent>
+        requires std::is_convertible_v<const Pattern&, std::string_view> && std::is_convertible_v<const Intent&, std::string_view>
+    Value search(const Pattern& pattern, const Intent& intent) const {
+        return search({{"pattern", std::string(std::string_view(pattern))}, {"intent", std::string(std::string_view(intent))}});
+    }
+    Value help() const { return call("s.info", {{"topic", "fs"}}); }
+    // Alias: the plain edit_file tool's name; the method lives at s.edit.edit_file.
+    Value edit_file(const Json::Object& arguments = {}) const { return call("edit.edit_file", arguments); }
     SHGREP_CPP_METHOD(fs, search_bytes)
     SHGREP_CPP_METHOD(fs, file_info)
     SHGREP_CPP_METHOD(fs, create_text_file)
@@ -127,7 +190,37 @@ struct Root {
     Lsp lsp;
     Edit edit;
     Fs fs;
-    std::string info(const std::string& topic = "") const { return call("s.info", {{"topic", topic}}).string(); }
+    // s.search is s.fs.search_for_pattern (see Fs::search).
+    Value search(const Json::Object& arguments = {}) const { return fs.search(arguments); }
+    template<class Pattern> requires std::is_convertible_v<const Pattern&, std::string_view>
+    Value search(const Pattern& pattern) const { return fs.search(pattern); }
+    template<class Pattern, class Intent>
+        requires std::is_convertible_v<const Pattern&, std::string_view> && std::is_convertible_v<const Intent&, std::string_view>
+    Value search(const Pattern& pattern, const Intent& intent) const { return fs.search(pattern, intent); }
+    Value batch() const { return call("s.batch"); }
+    Value investigate(const Json::Object& arguments) const { return call("investigate", arguments); }
+    Value help(const std::string& topic = "") const { return info(topic); }
+    // Agents also use s.info to print a result. Text that cannot be a topic name (a dump, a sentence) is printed and
+    //   returned, and an unknown topic returns the error text instead of failing the whole cell.
+    Value info(const std::string& topic = "") const {
+        if (topic.starts_with("discover:") && topic.size() <= 265)
+            return call("s.info", {{"topic", topic}});
+        const bool name = topic.size() <= 64 && std::all_of(topic.begin(), topic.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '.' || c == '_';
+        });
+        if (!name) return Json(print(topic));
+        try {
+            return call("s.info", {{"topic", topic}});
+        } catch (const std::runtime_error& error) {
+            return Json(std::string(error.what()) + "\nTopics: quick, manual, lsp, edit, fs, Value, or a method such as fs.read_file.");
+        }
+    }
+    Value info(const Value& value) const { return Json(print(value.dump(2))); }
+    static std::string print(const std::string& text) {
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        std::fputc('\n', stdout);
+        return text;
+    }
     std::string vars() const { return call("s.vars").string(); }
     std::string clear() const { return call("s.clear").string(); }
 };

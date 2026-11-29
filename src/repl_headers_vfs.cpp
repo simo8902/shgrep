@@ -1,8 +1,16 @@
 #include "repl_headers_vfs.hpp"
 #include "repl_header_pack.hpp"
 
+#if defined(_WIN32)
 #include <Windows.h>
 #include <compressapi.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -34,6 +42,7 @@ struct Entry {
     uint64_t data_offset = 0;
 };
 
+#if defined(_WIN32)
 struct PackMapping {
     struct Handle {
         HANDLE value = nullptr;
@@ -69,6 +78,47 @@ struct PackMapping {
     PackMapping(const PackMapping&) = delete;
     PackMapping& operator=(const PackMapping&) = delete;
 };
+
+#else
+// Member ownership also closes the descriptor when construction fails.
+struct PackMapping {
+    struct Descriptor {
+        int value = -1;
+        ~Descriptor() { if (value >= 0) ::close(value); }
+        Descriptor() = default;
+        Descriptor(const Descriptor&) = delete;
+        Descriptor& operator=(const Descriptor&) = delete;
+    } file;
+    const char* bytes = nullptr;
+    uint64_t size = 0;
+
+    explicit PackMapping(const std::filesystem::path& path) {
+        int descriptor;
+        do { descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); }
+        while (descriptor < 0 && errno == EINTR);
+        if (descriptor < 0)
+            throw std::system_error(errno, std::system_category(), "cannot open shgrep.dat");
+        file.value = descriptor;
+        struct stat info{};
+        if (::fstat(file.value, &info) != 0)
+            throw std::system_error(errno, std::system_category(), "cannot size shgrep.dat");
+        if (info.st_size < 0 || static_cast<uint64_t>(info.st_size) < kPackHeaderBytes ||
+            static_cast<uint64_t>(info.st_size) > kMaximumPackBytes ||
+            static_cast<uint64_t>(info.st_size) > std::numeric_limits<size_t>::max())
+            throw std::runtime_error("invalid shgrep.dat size");
+        size = static_cast<uint64_t>(info.st_size);
+        void* mapped = ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_PRIVATE, file.value, 0);
+        if (mapped == MAP_FAILED)
+            throw std::system_error(errno, std::system_category(), "cannot map shgrep.dat");
+        bytes = static_cast<const char*>(mapped);
+    }
+    ~PackMapping() {
+        if (bytes) ::munmap(const_cast<char*>(bytes), static_cast<size_t>(size));
+    }
+    PackMapping(const PackMapping&) = delete;
+    PackMapping& operator=(const PackMapping&) = delete;
+};
+#endif
 
 struct PackData {
     PackMapping mapping;
@@ -137,6 +187,7 @@ public:
     BufferKind getBufferKind() const override { return kind_; }
 };
 
+#if defined(_WIN32)
 class ReusableDecompressor {
     DECOMPRESSOR_HANDLE handle_ = nullptr;
     void discard() { if (handle_) CloseDecompressor(handle_); handle_ = nullptr; }
@@ -164,6 +215,17 @@ public:
     }
 };
 
+#else
+// The Linux packer stores every entry, so a compressed entry means a pack built by the Windows tool;
+// this build refuses it rather than guessing at the stream.
+class ReusableDecompressor {
+public:
+    std::error_code decode(const char*, size_t, char*, size_t) {
+        return std::make_error_code(std::errc::not_supported);
+    }
+};
+#endif
+
 struct PackCursor {
     const char* bytes;
     uint64_t size;
@@ -190,10 +252,12 @@ std::string to_utf8(const std::filesystem::path& path) {
 }
 
 std::string fold_path(std::string value) {
+#if defined(_WIN32)
     for (char& ch : value) {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
         if (ch == '\\') ch = '/';
     }
+#endif
     return value;
 }
 

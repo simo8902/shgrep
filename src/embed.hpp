@@ -26,6 +26,9 @@ bool embed_built();
 // anything; it is a no-op in the portable build.
 void start_embedder();
 
+// True once the model finished loading. Intent reads use BM25 until then instead of blocking.
+bool embedder_ready();
+
 // Waits, at most `timeout`, while a model load that start_embedder began is still running; returns at once when
 // none is. Called before the server exits: the load runs on a detached thread inside the GPU runtime, and process
 // exit while that thread is still in it never finishes (the server hung until killed). No-op in the portable build.

@@ -12,6 +12,11 @@ namespace shgrep {
 class DirectoryWatch {
 public:
     explicit DirectoryWatch(const std::filesystem::path& root);
+#if defined(__linux__)
+    // Search indexes watch the already-validated directory and Git's local exclude
+    // file. The descriptor is borrowed here and duplicated for watcher ownership.
+    DirectoryWatch(const std::filesystem::path& root, bool git_excludes, int root_descriptor);
+#endif
     ~DirectoryWatch();
     DirectoryWatch(const DirectoryWatch&) = delete;
     DirectoryWatch& operator=(const DirectoryWatch&) = delete;
