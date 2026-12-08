@@ -1,4 +1,5 @@
 #include "rank.hpp"
+#include "embed.hpp"
 #include "banner.hpp"
 #include "files.hpp"
 #include <condition_variable>
@@ -11,9 +12,11 @@
 #include "native_unicode.hpp"
 #endif
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cmath>
+#include <cwchar>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -59,6 +62,34 @@ uint32_t setting_number(const wchar_t* name, uint32_t fallback, uint32_t high) {
 #endif
 }
 
+double setting_real(const wchar_t* name, double fallback) {
+    const auto bad = [&] {
+        std::string label;
+        for (const wchar_t* c = name; *c; ++c) label.push_back(static_cast<char>(*c));
+        return std::runtime_error(label + " must be a number");
+    };
+#if defined(__linux__)
+    const std::string key = unicode::utf8(name);
+    const char* configured = std::getenv(key.c_str());
+    if (!configured || !*configured) return fallback;
+    char* end = nullptr;
+    errno = 0;
+    const double value = std::strtod(configured, &end);
+    if (errno || end == configured || *end != '\0' || !std::isfinite(value)) throw bad();
+    return value;
+#else
+    wchar_t buffer[64];
+    const DWORD size = GetEnvironmentVariableW(name, buffer, 64);
+    if (!size) return fallback;
+    if (size >= 64) throw bad();
+    wchar_t* end = nullptr;
+    errno = 0;
+    const double value = std::wcstod(buffer, &end);
+    if (errno || end == buffer || *end != L'\0' || !std::isfinite(value)) throw bad();
+    return value;
+#endif
+}
+
 #if defined(_WIN32)
 struct WinHttpHandle {
     HINTERNET value;
@@ -67,8 +98,6 @@ struct WinHttpHandle {
 
 #endif
 
-// One blocking JSON POST to a loopback llama-server. Throws std::runtime_error on any transport or HTTP failure.
-// SAFETY: loopback only (127.0.0.1), no proxy, no redirects, no credentials or cookies.
 using RankClock = std::chrono::steady_clock;
 void check_rank_request(RankClock::time_point deadline,
                         const std::shared_ptr<std::atomic_bool>& cancelled) {
@@ -76,66 +105,15 @@ void check_rank_request(RankClock::time_point deadline,
     if (RankClock::now() >= deadline) throw std::runtime_error("ranked search timed out");
 }
 
-// A transport failure records whether it happened before sending, which controls the retry pause below.
-using RerankResponse = std::expected<std::string, RerankFailure>;
-
-// Process-wide memory of an unreachable reranker (issue #88). Windows retries a refused loopback connect for about
-// 2 s, so without it every ranked search paid that wait. After one unreachable result, searches skip the reranker for
-// SHGREP_RERANK_RETRY_MS, then try again once; a successful rerank clears it.
-struct RerankOutage {
+// The endpoint that answered last (/v1/rerank or the legacy /rerank), so later calls try it first.
+struct RerankEndpoint {
     std::mutex mutex;
-    uint32_t port = 0;  // 0 = no outage recorded
-    RankClock::time_point retry_at{};
-    std::string reason;
-    uint32_t endpoint_port = 0;
-    bool legacy_endpoint = false;
-    bool probing = false;
+    uint32_t port = 0;
+    bool legacy = false;
 };
-RerankOutage& rerank_outage() {
-    static RerankOutage outage;
-    return outage;
-}
-// Empty when the reranker on `port` may be tried now; otherwise why it is skipped and when it is tried again.
-std::string rerank_skip_reason(uint32_t port) {
-    auto& outage = rerank_outage();
-    std::lock_guard lock(outage.mutex);
-    const auto now = RankClock::now();
-    if (outage.port != port || now >= outage.retry_at) return {};
-    const auto seconds = std::chrono::ceil<std::chrono::seconds>(outage.retry_at - now).count();
-    return "skipped: it was unreachable on an earlier search (" + outage.reason + "); next try in " +
-           std::to_string(seconds) + " s";
-}
-struct RerankProbe {
-    bool acquired = false;
-    bool busy = false;
-    explicit RerankProbe(uint32_t port) {
-        auto& state = rerank_outage();
-        std::lock_guard lock(state.mutex);
-        if (state.endpoint_port == port && state.port != port) return;
-        busy = state.probing;
-        acquired = !busy;
-        if (acquired) state.probing = true;
-    }
-    ~RerankProbe() {
-        if (!acquired) return;
-        auto& state = rerank_outage();
-        std::lock_guard lock(state.mutex);
-        state.probing = false;
-    }
-};
-
-void record_rerank_outage(uint32_t port, const std::string& reason, uint32_t retry_ms) {
-    if (!retry_ms) return;  // SHGREP_RERANK_RETRY_MS=0: try on every search
-    auto& outage = rerank_outage();
-    std::lock_guard lock(outage.mutex);
-    outage.port = port;
-    outage.retry_at = RankClock::now() + std::chrono::milliseconds(retry_ms);
-    outage.reason = reason;
-}
-void clear_rerank_outage(uint32_t port) {
-    auto& outage = rerank_outage();
-    std::lock_guard lock(outage.mutex);
-    if (outage.port == port) outage.port = 0;
+RerankEndpoint& rerank_endpoint() {
+    static RerankEndpoint endpoint;
+    return endpoint;
 }
 #if defined(_WIN32)
 struct HttpState {
@@ -167,68 +145,70 @@ struct HttpState {
 };
 
 #endif
-RerankResponse post_json(uint32_t port, const wchar_t* path, const std::string& body,
-                         RankClock::time_point deadline, const std::shared_ptr<std::atomic_bool>& cancelled,
-                         int& status_out) {
+} // namespace
+
+std::expected<std::string, LoopbackFailure> request_loopback_json(
+    uint32_t port, const wchar_t* path, const std::string* body, RankClock::time_point deadline,
+    const std::shared_ptr<std::atomic_bool>& cancelled, int& status_out) {
     check_rank_request(deadline, cancelled);
 #if defined(__linux__)
-    // No HTTP client in the Linux build yet: the reranker reports itself unavailable instead of pretending.
+    // No HTTP client in the Linux build yet: the loopback server reports itself unavailable instead of pretending.
     (void)port; (void)path; (void)body; (void)cancelled; (void)status_out;
     check_rank_request(deadline, cancelled);
-    return std::unexpected(RerankFailure{"the reranker client is not available in this Linux build"});
+    return std::unexpected(LoopbackFailure{"the loopback HTTP client is not available in this Linux build"});
 #else
-    WinHttpHandle session{WinHttpOpen(L"shgrep-rank/1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+    WinHttpHandle session{WinHttpOpen(L"shgrep/1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
                                       WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC)};
-    if (!session.value) return std::unexpected(RerankFailure{"cannot initialize WinHTTP"});
+    if (!session.value) return std::unexpected(LoopbackFailure{"cannot initialize WinHTTP"});
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - RankClock::now()).count();
     const int budget = static_cast<int>(std::clamp<int64_t>(remaining, 1, 300000));
     WinHttpSetTimeouts(session.value, std::min(budget, 2000), std::min(budget, 2000), budget, budget);
     WinHttpHandle connection{WinHttpConnect(session.value, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0)};
-    if (!connection.value) return std::unexpected(RerankFailure{"cannot connect to the reranker"});
+    if (!connection.value) return std::unexpected(LoopbackFailure{"cannot connect to the loopback server"});
     auto state = std::make_shared<HttpState>();
-    state->body = body;
-    WinHttpHandle request{WinHttpOpenRequest(connection.value, L"POST", path, nullptr, WINHTTP_NO_REFERER,
+    if (body) state->body = *body;
+    WinHttpHandle request{WinHttpOpenRequest(connection.value, body ? L"POST" : L"GET", path, nullptr, WINHTTP_NO_REFERER,
                                              WINHTTP_DEFAULT_ACCEPT_TYPES, 0)};
-    if (!request.value) return std::unexpected(RerankFailure{"cannot create the reranker request"});
+    if (!request.value) return std::unexpected(LoopbackFailure{"cannot create the loopback server request"});
     auto owner = std::make_unique<std::shared_ptr<HttpState>>(state);
     const DWORD_PTR context = reinterpret_cast<DWORD_PTR>(owner.get());
     if (!WinHttpSetOption(request.value, WINHTTP_OPTION_CONTEXT_VALUE,
                           const_cast<DWORD_PTR*>(&context), sizeof(context)))
-        return std::unexpected(RerankFailure{"cannot configure reranker request context"});
+        return std::unexpected(LoopbackFailure{"cannot configure loopback HTTP request context"});
     if (WinHttpSetStatusCallback(request.value, HttpState::callback,
           WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
-        return std::unexpected(RerankFailure{"cannot configure reranker completion callback"});
+        return std::unexpected(LoopbackFailure{"cannot configure reranker completion callback"});
     owner.release(); // The HANDLE_CLOSING callback owns this context, including on cancellation.
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
     if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) ||
         !WinHttpSetOption(request.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)))
-        return std::unexpected(RerankFailure{"cannot configure reranker request policy"});
+        return std::unexpected(LoopbackFailure{"cannot configure loopback HTTP request policy"});
     auto begin = [&] {
         check_rank_request(deadline, cancelled);
         std::lock_guard lock(state->mutex);
         state->completed = state->error = state->read_size = 0;
     };
     // Only failures before sending start the retry pause; later failures belong to this request.
-    auto started = [](BOOL ok, bool sending) -> std::expected<void, RerankFailure> {
+    auto started = [](BOOL ok, bool sending) -> std::expected<void, LoopbackFailure> {
         if (ok) return {};
         const DWORD error = GetLastError();
         if (error == ERROR_IO_PENDING) return {};
-        return std::unexpected(RerankFailure{
-            "reranker request failed (WinHTTP error " + std::to_string(error) + ")", sending});
+        return std::unexpected(LoopbackFailure{
+            "loopback HTTP request failed (WinHTTP error " + std::to_string(error) + ")", sending});
     };
-    auto wait = [&](DWORD expected) -> std::expected<void, RerankFailure> {
+    auto wait = [&](DWORD expected) -> std::expected<void, LoopbackFailure> {
         std::unique_lock lock(state->mutex);
         for (;;) {
             // A budget shorter than Windows' ~2 s connect retry ends before the refusal arrives; still unreachable.
             if (expected == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE && !(cancelled && cancelled->load()) &&
                 RankClock::now() >= deadline)
-                return std::unexpected(RerankFailure{
-                    "reranker did not accept the connection within the reranking budget", true});
+                return std::unexpected(LoopbackFailure{
+                    "loopback server did not accept the connection before the deadline", true});
             check_rank_request(deadline, cancelled);
             if (state->error)
-                return std::unexpected(RerankFailure{
-                    "reranker response failed (WinHTTP error " + std::to_string(state->error) + ")",
+                return std::unexpected(LoopbackFailure{
+                    "loopback HTTP response failed (WinHTTP error " + std::to_string(state->error) + ")",
                     expected == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE});
             if (state->completed == expected) return {};
             state->ready.wait_for(lock, std::chrono::milliseconds(10));
@@ -250,7 +230,7 @@ RerankResponse post_json(uint32_t port, const wchar_t* path, const std::string& 
     DWORD status = 0, status_size = sizeof(status);
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX))
-        return std::unexpected(RerankFailure{"cannot read the reranker's HTTP status"});
+        return std::unexpected(LoopbackFailure{"cannot read the loopback server's HTTP status"});
     status_out = static_cast<int>(status);
     std::string response;
     for (;;) {
@@ -262,7 +242,7 @@ RerankResponse post_json(uint32_t port, const wchar_t* path, const std::string& 
         const DWORD got = state->read_size;
         if (!got) break;
         if (got > state->buffer.size() || response.size() + got > (4u << 20))
-            return std::unexpected(RerankFailure{"reranker response exceeds 4 MiB"});
+            return std::unexpected(LoopbackFailure{"loopback HTTP response exceeds 4 MiB"});
         response.append(state->buffer.data(), got);
     }
     check_rank_request(deadline, cancelled);
@@ -270,7 +250,14 @@ RerankResponse post_json(uint32_t port, const wchar_t* path, const std::string& 
 #endif
 }
 
-// Document text for the reranker: where the hunk is, then its code cut to max_bytes at a character boundary.
+namespace {
+std::string_view rerank_excerpt(std::string_view code, size_t max_bytes) {
+    size_t cut = std::min(code.size(), max_bytes);
+    while (cut > 0 && cut < code.size() && (static_cast<unsigned char>(code[cut]) & 0xc0) == 0x80) --cut;
+    return code.substr(0, cut);
+}
+
+// Document text for the HTTP reranker: where the hunk is, then its code.
 std::string rerank_document(const RankCandidate& candidate, size_t max_bytes) {
     std::string text = "file: ";
     text.append(candidate.path);
@@ -278,9 +265,7 @@ std::string rerank_document(const RankCandidate& candidate, size_t max_bytes) {
         text += " (lines " + std::to_string(candidate.first_line) + "-" +
                 std::to_string(std::max(candidate.first_line, candidate.last_line)) + ")";
     text += '\n';
-    size_t cut = std::min(candidate.code.size(), max_bytes);
-    while (cut > 0 && cut < candidate.code.size() && (static_cast<unsigned char>(candidate.code[cut]) & 0xc0) == 0x80) --cut;
-    text.append(candidate.code.substr(0, cut));
+    text.append(rerank_excerpt(candidate.code, max_bytes));
     return text;
 }
 
@@ -561,29 +546,32 @@ Ranker::Ranker(std::string intent) : intent_(std::move(intent)) {
     rerank_port_set_ = GetEnvironmentVariableW(L"SHGREP_RERANK_PORT", nullptr, 0) != 0;
 #endif
     rerank_port_ = setting_number(L"SHGREP_RERANK_PORT", 0, 65535);
-    rerank_retry_ms_ = setting_number(L"SHGREP_RERANK_RETRY_MS", 60000, 3600000);
     rerank_pool_ = setting_number(L"SHGREP_RERANK_POOL", 24, 100000);
     rerank_budget_ms_ = std::max<uint32_t>(setting_number(L"SHGREP_RERANK_BUDGET_MS", 3000, 300000), 1);
+    hard_ = embed_built();  // The GPU build filters reranked candidates; there is no soft switch.
+    rerank_min_ = setting_real(L"SHGREP_RERANK_MIN", 0.0);
 }
 
 // Scores the ranked candidates in one request and reorders them by the reranker's relevance, best first.
 std::expected<void, RerankFailure> Ranker::rerank(const std::vector<RankCandidate>& candidates, std::vector<Ranked>& ranked,
-                                                  const std::shared_ptr<std::atomic_bool>& cancelled) {
+                                                  const std::shared_ptr<std::atomic_bool>& cancelled, const char* model) {
     constexpr size_t document_bytes = 2000;
     Json::Array documents;
     documents.reserve(ranked.size());
     for (const auto& item : ranked) documents.emplace_back(rerank_document(candidates[item.index], document_bytes));
-    const std::string body = Json(Json::Object{{"model", "reranker"}, {"query", intent_}, {"documents", std::move(documents)}}).dump();
+    if (!model) model = "reranker";
+    const std::string body = Json(Json::Object{{"model", model}, {"query", intent_}, {"documents", std::move(documents)}}).dump();
     int status = 0;
     const auto deadline = request_deadline(RankClock::now() + std::chrono::milliseconds(rerank_budget_ms_));
-    auto& outage = rerank_outage();
+    auto& endpoint = rerank_endpoint();
     bool legacy = false;
     {
-        std::lock_guard lock(outage.mutex);
-        legacy = outage.endpoint_port == rerank_port_ && outage.legacy_endpoint;
+        std::lock_guard lock(endpoint.mutex);
+        legacy = endpoint.port == rerank_port_ && endpoint.legacy;
     }
     auto send = [&](bool old_endpoint) {
-        return post_json(rerank_port_, old_endpoint ? L"/rerank" : L"/v1/rerank", body, deadline, cancelled, status);
+        return request_loopback_json(rerank_port_, old_endpoint ? L"/rerank" : L"/v1/rerank", &body,
+                                     deadline, cancelled, status);
     };
     auto response = send(legacy);
     if (!response) return std::unexpected(std::move(response.error()));
@@ -598,7 +586,7 @@ std::expected<void, RerankFailure> Ranker::rerank(const std::vector<RankCandidat
     catch (const std::exception&) { return std::unexpected(RerankFailure{"reranker returned invalid JSON"}); }
     const Json* results = std::holds_alternative<Json::Object>(parsed.value) ? parsed.get("results") : nullptr;
     if (!results || !std::holds_alternative<Json::Array>(results->value))
-        return std::unexpected(RerankFailure{"reranker answer has no results; start llama-server with --reranking --pooling rank"});
+        return std::unexpected(RerankFailure{"reranker answer has no results array"});
     std::vector<double> relevance(ranked.size(), std::numeric_limits<double>::quiet_NaN());
     for (const Json& entry : results->array()) {
         const Json* index = std::holds_alternative<Json::Object>(entry.value) ? entry.get("index") : nullptr;
@@ -612,6 +600,8 @@ std::expected<void, RerankFailure> Ranker::rerank(const std::vector<RankCandidat
         const int64_t at = index->integer();
         if (at < 0 || static_cast<size_t>(at) >= relevance.size() || !std::isfinite(value))
             return std::unexpected(RerankFailure{"reranker result is out of range"});
+        if (!std::isnan(relevance[static_cast<size_t>(at)]))
+            return std::unexpected(RerankFailure{"reranker returned a duplicate candidate"});
         relevance[static_cast<size_t>(at)] = value;
     }
     for (double value : relevance)
@@ -623,11 +613,72 @@ std::expected<void, RerankFailure> Ranker::rerank(const std::vector<RankCandidat
     std::stable_sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b) { return a.rerank_score > b.rerank_score; });
     reranked_ = ranked.size();
     {
-        std::lock_guard lock(outage.mutex);
-        outage.endpoint_port = rerank_port_;
-        outage.legacy_endpoint = legacy;
+        std::lock_guard lock(endpoint.mutex);
+        endpoint.port = rerank_port_;
+        endpoint.legacy = legacy;
     }
     return {};
+}
+
+std::expected<void, RerankFailure> Ranker::configured_rerank(
+    const std::vector<RankCandidate>& candidates, std::vector<Ranked>& ranked,
+    const std::shared_ptr<std::atomic_bool>& cancelled, const char* model) {
+    if (embed_built()) {
+        std::vector<EmbedDocument> documents;
+        documents.reserve(ranked.size());
+        for (const auto& entry : ranked) {
+            const auto& candidate = candidates[entry.index];
+            documents.push_back({candidate.path.empty() ? std::string_view("none") : candidate.path,
+                                 rerank_excerpt(candidate.code, 2000)});
+        }
+        try {
+            const auto deadline = request_deadline(RankClock::now() + std::chrono::minutes(2));
+            const auto scores = embed_rerank(intent_, documents, deadline, cancelled);
+            for (size_t i = 0; i < ranked.size(); ++i) {
+                ranked[i].reranked = true;
+                ranked[i].rerank_score = scores[i];
+            }
+            std::stable_sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b) {
+                return a.rerank_score > b.rerank_score;
+            });
+            reranked_ = ranked.size();
+            apply_rerank_filter(ranked);
+            return {};
+        } catch (const EmbedFailure& error) {
+            return std::unexpected(RerankFailure{error.what()});
+        }
+    }
+
+    if (!rerank_port_)
+        return std::unexpected(RerankFailure{"set SHGREP_RERANK_PORT to the loopback server serving model loom"});
+    auto result = rerank(candidates, ranked, cancelled, model);
+    if (!result) return result;
+    apply_rerank_filter(ranked);
+    return {};
+}
+
+void Ranker::apply_rerank_filter(std::vector<Ranked>& ranked) {
+    if (!hard_ || ranked.empty()) return;
+    size_t kept = 0;
+    for (const Ranked& item : ranked) {
+        if (item.reranked && item.rerank_score < rerank_min_) {
+            ++rerank_dropped_;
+            continue;
+        }
+        ranked[kept++] = item;
+    }
+    ranked.resize(kept);
+}
+
+std::expected<std::vector<Ranked>, RerankFailure> Ranker::rerank_output(
+    const std::vector<RankCandidate>& candidates, const std::shared_ptr<std::atomic_bool>& cancelled) {
+    std::vector<Ranked> ranked;
+    reranked_ = rerank_dropped_ = 0;
+    ranked.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) ranked.push_back({i, i});
+    if (auto result = configured_rerank(candidates, ranked, cancelled, "loom"); !result)
+        return std::unexpected(std::move(result.error()));
+    return ranked;
 }
 
 std::vector<Ranked> Ranker::rank(const std::vector<RankCandidate>& candidates,
@@ -677,7 +728,7 @@ std::vector<Ranked> Ranker::rank(const std::vector<RankCandidate>& candidates,
         return scores[a] > scores[b];
     });
     // With a reranker the keyword stage keeps a wider pool for it to reorder; without one it keeps what is returned.
-    const bool use_reranker = rerank_port_ != 0;
+    const bool use_reranker = embed_built() || rerank_port_ != 0;
     size_t keep = use_reranker ? rerank_pool_ : return_limit_;
     // A raised return limit larger than the rerank pool keeps that many, so the reranker cannot shrink the answer.
     if (use_reranker && keep && return_limit_ > keep) keep = return_limit_;
@@ -717,39 +768,19 @@ std::vector<Ranked> Ranker::rank(const std::vector<RankCandidate>& candidates,
         }
     }
     mode_ = dense_ ? "meaning" : "keyword";
-    rerank_error_.clear();
     reranked_ = rerank_ms_ = 0;
-    if (use_reranker && ranked.size() > 1) {
+    rerank_dropped_ = 0;
+    if (use_reranker && !ranked.empty()) {
         const auto started = std::chrono::steady_clock::now();
-        // Routine reranker errors leave the original order intact; report the reason with the search result.
-        if (std::string skipped = rerank_skip_reason(rerank_port_); !skipped.empty()) {
-            rerank_error_ = std::move(skipped);
-        } else {
-            RerankProbe probe(rerank_port_);
-            std::expected<void, RerankFailure> result;
-            try {
-                if (probe.busy)
-                    result = std::unexpected(RerankFailure{"another search is checking the reranker"});
-                else if (std::string skipped = rerank_skip_reason(rerank_port_); !skipped.empty())
-                    result = std::unexpected(RerankFailure{std::move(skipped)});
-                else result = rerank(candidates, ranked, cancelled);
-                if (result) {
-                    mode_ = "rerank";
-                    clear_rerank_outage(rerank_port_);
-                }
-            } catch (const std::exception& error) {
-                check_rank_request(deadline, cancelled);
-                rerank_error_ = error.what();
-            }
-            if (!result) {
-                check_rank_request(deadline, cancelled);
-                rerank_error_ = std::move(result.error().message);
-                if (result.error().unreachable)
-                    record_rerank_outage(rerank_port_, rerank_error_, rerank_retry_ms_);
-            }
-        }
+        // The reranker is required: a failure fails the search; keyword order is never returned in its place.
+        const auto result = configured_rerank(candidates, ranked, cancelled);
         rerank_ms_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started).count());
+        if (!result) {
+            check_rank_request(deadline, cancelled);
+            throw std::runtime_error("reranker required: " + result.error().message);
+        }
+        mode_ = "rerank";
     }
     check_rank_request(deadline, cancelled);
     if (return_limit_ && ranked.size() > return_limit_) ranked.resize(return_limit_);
@@ -759,33 +790,22 @@ std::vector<Ranked> Ranker::rank(const std::vector<RankCandidate>& candidates,
 }
 
 std::string Ranker::check_reranker(const std::shared_ptr<std::atomic_bool>& cancelled) {
-    const RequestDeadline health_deadline(RankClock::now() + std::chrono::seconds(3));
+    if (embed_built()) return {};  // require_loom reports Loom before every tool call.
     if (!rerank_port_)
-        return std::string("the optional reranker is off (") + (rerank_port_set_ ? "SHGREP_RERANK_PORT=0" : "SHGREP_RERANK_PORT not set") +
+        return std::string("no reranker is configured (") + (rerank_port_set_ ? "SHGREP_RERANK_PORT=0" : "SHGREP_RERANK_PORT not set") +
                "); ranked searches use built-in BM25 only";
     const std::vector<RankCandidate> candidates{{"health.txt", 1, 1, "merge two sorted lists"}, {"health.txt", 3, 3, "draw a circle"}};
     std::vector<Ranked> ranked{{0, 0, 0}, {1, 1, 0}};
     const auto notice = [&](const std::string& reason) {
-        return "the optional reranker on 127.0.0.1:" + std::to_string(rerank_port_) + " is not running (" + reason +
-               "); ranked searches use built-in BM25 only. To also rerank the top hunks, start: llama-server -m "
-               "<reranker>.gguf --reranking --pooling rank --embedding --host 127.0.0.1 --port " + std::to_string(rerank_port_);
+        return "the reranker on 127.0.0.1:" + std::to_string(rerank_port_) + " is not working (" + reason +
+               "); ranked searches fail until it does.";
     };
-    // An explicit check always tries the server and updates the retry pause that ranked searches use.
-    std::expected<void, RerankFailure> result;
-    RerankProbe probe(rerank_port_);
-    if (probe.busy) return {};
     try {
-        result = rerank(candidates, ranked, cancelled);
-        if (result) clear_rerank_outage(rerank_port_);
+        if (auto result = rerank(candidates, ranked, cancelled); result) return {};
+        else return notice(result.error().message);
     } catch (const std::exception& error) {
         return notice(error.what());
     }
-    if (!result) {
-        if (result.error().unreachable)
-            record_rerank_outage(rerank_port_, result.error().message, rerank_retry_ms_);
-        return notice(result.error().message);
-    }
-    return {};
 }
 
 Json Ranker::report() const {
@@ -797,12 +817,15 @@ Json Ranker::report() const {
                                            : std::string("bm25(k1=1.2,b=0.75)")},
                         {"path_prior", "source 1, tests/docs 0.5, generated 0.25"}};
     if (unscored_) report.emplace("unscored", true);
-    if (!rerank_port_) report.emplace("reranker", rerank_port_set_ ? "off (SHGREP_RERANK_PORT=0)" : "off (SHGREP_RERANK_PORT not set)");
-    if (rerank_port_) {
-        report.emplace("rerank_port", static_cast<int64_t>(rerank_port_));
+    if (embed_built()) report.emplace("reranker", "loom");
+    else if (rerank_port_) report.emplace("rerank_port", static_cast<int64_t>(rerank_port_));
+    else report.emplace("reranker", rerank_port_set_ ? "off (SHGREP_RERANK_PORT=0)" : "off (SHGREP_RERANK_PORT not set)");
+    if (embed_built() || rerank_port_) {
         report.emplace("rerank_scored", reranked_);
         report.emplace("rerank_ms", rerank_ms_);
-        if (!rerank_error_.empty()) report.emplace("rerank_error", rerank_error_);
+        report.emplace("rerank_hard", hard_);
+        report.emplace("rerank_min", rerank_min_);
+        report.emplace("rerank_dropped", rerank_dropped_);
     }
     return report;
 }

@@ -7,20 +7,22 @@
 #include "files.hpp"
 #include "lsp.hpp"
 #include "embed.hpp"
+#include "rank.hpp"
 #include "repl_ipc.hpp"
 #include <thread>
+#include <cerrno>
+#include <cstdlib>
 #if defined(_WIN32)
 #include <bcrypt.h>
 #else
 #include "process_posix.hpp"
-#include <cerrno>
-#include <cstdlib>
 #include <csignal>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -39,12 +41,63 @@ namespace shgrep {
 namespace {
 using J = Json;
 using Clock = std::chrono::steady_clock;
-constexpr size_t max_code = 256 * 1024, max_sessions = 8;
+constexpr size_t max_code = 256 * 1024, default_max_sessions = 8;
 constexpr size_t max_value_bytes = 256ull << 20;
+// HARDEN: bound the number of live REPL sessions; each session can hold a worker and its JIT state.
+size_t repl_session_limit() {
+    const char* text = std::getenv("SHGREP_REPL_MAX_SESSIONS");
+    if (!text || !*text) return default_max_sessions;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (errno || end == text || *end || value < 1 || value > 64) return default_max_sessions;
+    return static_cast<size_t>(value);
+}
 [[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
 std::string string_arg(const J& args, const char* key, const std::string& fallback = {}) {
     const J* value = args.get(key);
     return value ? value->string() : fallback;
+}
+// A list sent as JSON text ("[\"a\",\"b\"]"): clients quote values whose type the listed schema does not declare
+// (the compact files tool lists the shared fields only; live, 2026-12-08). The parsed list, or nothing.
+std::optional<J> json_array_text(const J& value) {
+    if (!std::holds_alternative<std::string>(value.value)) return std::nullopt;
+    const std::string& text = value.string();
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos || text[first] != '[') return std::nullopt;
+    try {
+        J parsed = J::parse(text);
+        if (std::holds_alternative<J::Array>(parsed.value)) return parsed;
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
+}
+// A quoted value for a field of another declared type: "48" for an integer, "true" or "false" for a boolean, a JSON
+// list or one value for an array. Returns the conversion for the reply's note, empty when none was needed.
+std::string coerce_quoted_value(const std::string& key, const std::string& type, J& value) {
+    if (!std::holds_alternative<std::string>(value.value) || value.string().empty()) return {};
+    const std::string text = value.string();
+    if (type == "array") {
+        if (auto parsed = json_array_text(value)) {
+            value = std::move(*parsed);
+            return key + " JSON text->list";
+        }
+        value = J::Array{value};  // one value where the field takes a list
+        return {};
+    }
+    if (type == "boolean" && (text == "true" || text == "false")) {
+        value = text == "true";
+        return key + " \"" + text + "\"->" + text;
+    }
+    if (type == "integer") {
+        int64_t number = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+        if (error == std::errc{} && end == text.data() + text.size()) {
+            value = number;
+            return key + " \"" + text + "\"->" + text;
+        }
+    }
+    return {};
 }
 std::string path_text(const std::filesystem::path& path) {
     const auto text = path.generic_u8string();
@@ -141,7 +194,7 @@ J fallback_definition(const std::string& name) {
     } else if (name == "edit_file") {
         erase_properties(definition, {"name_path", "new_name", "rename_text_occurrences", "column", "diagnostics", "on_new_errors", "indent"});
         operations(definition, {"text", "replace_content", "replace_in_files", "insert_at_line", "replace_lines", "delete_lines"},
-            "Edit non-code text: exact replacements (edits), literal or regex replace_content/replace_in_files (needle, repl), or 1-based line edits. dry_run previews a diff. Code files are refused while their language server works. Not for code: lsp method=edit.replace_in_symbol, or edit.replace_outside_symbols for imports.");
+            "Edit non-code text: exact replacements (edits), literal or regex replace_content/replace_in_files (needle, repl), or 1-based line edits. dry_run previews a diff. Code files are refused while their language server works, except delete_lines of lines outside every symbol. Not for code: lsp method=edit.replace_in_symbol, or edit.replace_outside_symbols for imports.");
         auto& props = std::get<J::Object>(std::get<J::Object>(std::get<J::Object>(definition.value).at("inputSchema").value).at("properties").value);
         props["new_text"] = J::Object{{"type", "string"}, {"description", "Line insertion/replacement content."}};
         props["line"] = J::Object{{"type", "integer"}, {"description", "insert_at_line: 1-based insertion line; EOF allowed."}};
@@ -230,7 +283,7 @@ const std::map<std::string, std::vector<ListedField>>& listed_fields() {
         {"lsp", {{"method", nullptr}, {"arguments", "The method's other fields; method=help with arguments.topic=<method> lists them."}}},
         {"repl", {{"calls", "1-32 named calls; 1-8 when one writes. With code, the cell reads their results using s.batch()."},
             {"preview_bytes", "Optional byte budget for successful structured read results; see help."},
-            {"code", "C++26 cell. With calls, return or print only selected results."}, {"session_id", "At most 8 sessions."},
+            {"code", "C++26 cell. With calls, return or print only selected results."}, {"session_id", "At most 8 sessions by default (SHGREP_REPL_MAX_SESSIONS, 1-64)."},
             {"timeout_ms", "Whole request deadline in milliseconds."}}},
     };
     return fields;
@@ -307,6 +360,7 @@ const std::map<std::string, std::vector<ListedField>>& compact_listed_fields() {
         {"repl", {{"calls", "1-32 named calls; 1-8 when one writes. With code, the cell reads their results using s.batch()."},
             {"code", "C++26 cell. With calls, return or print only selected results."},
             {"preview_bytes", "Optional byte budget for structured read previews."},
+            {"rerank_query", "Task in words for Loom to rerank read evidence; low scores are dropped."},
             {"session_id", "Keeps declarations between cells."}, {"timeout_ms", "Request deadline in milliseconds."}}},
     };
     return fields;
@@ -972,7 +1026,7 @@ std::string help(const std::string& topic, const SearchContext& context, bool di
             "s.vars() lists user C++ declarations; s.clear() resets the worker after the current cell finishes.\n"
             "Facade calls read current filesystem data through shgrep's native backends. Stored results are snapshots.\n"
             "All facade positions are 1-based; columns are UTF-16. Completed file edits are not rolled back if a later operation fails.\n"
-            "Each session has a separate worker (at most 8), with a 1 GiB job memory limit. Cells are limited to 256 KiB; captured output to 128 MiB.\n"
+            "Each session has a separate worker (SHGREP_REPL_MAX_SESSIONS, default 8, up to 64), with a 1 GiB job memory limit. Cells are limited to 256 KiB; captured output to 128 MiB.\n"
             "A cell that fails to compile is undone and the session keeps every earlier cell; compiler errors are reported without warnings, at most three. Timeout, cancellation and a worker crash reset that session and discard its declarations; successful cells are not replayed. Normal reset attempts cleanup; forced termination cannot guarantee destructors. The server and other sessions remain available.\n"
             "A C++ exception that escapes a cell statement is that cell's error; the session and its declarations stay, and the cell's later statements do not run.\n"
             "C++ cells are trusted native code with OS access, not sandboxed by facade root checks. --read-only disables native execution.\n"
@@ -985,7 +1039,8 @@ std::string help(const std::string& topic, const SearchContext& context, bool di
     }
     if (topic == "Json" || topic == "Symbol" || topic == "Result" || topic == "Value") {
         return "Facade methods accept const shgrep::Json::Object& and return shgrep::cpp::Value.\n"
-            "Value supports [\"field\"], [size_t{index}], get(key, fallback), array(), string(), integer(), boolean(), size(), dump() and dump(indent).\n"
+            "Value supports [\"field\"], [size_t{index}], get(key, fallback), contains(key), array(), string(), integer(), number() (double), boolean(), size(), dump() and dump(indent).\n"
+            "Type tests: is_null(), is_boolean(), is_number(), is_number_integer(), is_number_float(), is_string(), is_array(), is_object().\n"
             "array() returns a vector of Value copies. data exposes the underlying shgrep::Json. Use nullptr for JSON null.\n"
             "A final std::vector<shgrep::cpp::Value> is returned as a JSON array.\n"
             "Native LSP collections use [\"results\"]; diagnostics use [\"items\"] and optional [\"grouped\"].\n"
@@ -1041,6 +1096,27 @@ std::string repl_help_call(const J::Object& options, const SearchContext& contex
     return help(string_arg(J(options), "topic"), context);
 }
 
+#if defined(_WIN32)
+// A worker that outlives its reap keeps mapped code in its directory, so removal has to wait until the process
+// exits. shgrep-repl-* folders otherwise accumulate in %TEMP% run after run.
+std::mutex leftover_mutex;
+std::vector<std::filesystem::path> leftover_directories;
+void remove_leftover_directories() {
+    std::lock_guard lock(leftover_mutex);
+    for (const auto& directory : leftover_directories) {
+        std::error_code ec;
+        std::filesystem::remove_all(directory, ec);
+    }
+    leftover_directories.clear();
+}
+void defer_directory_removal(std::filesystem::path directory) {
+    static const bool registered = [] { std::atexit(remove_leftover_directories); return true; }();
+    (void)registered;
+    std::lock_guard lock(leftover_mutex);
+    leftover_directories.push_back(std::move(directory));
+}
+#endif
+
 class SessionFiles {
 #if defined(_WIN32)
     // Declared before WorkerProcess handles so cleanup runs after job closure
@@ -1077,9 +1153,14 @@ public:
     ~SessionFiles() {
         // Termination is asynchronous. Never remove mapped code while the
         // worker is alive, including after a timeout or a constructor failure.
-        if (process_.value && WaitForSingleObject(process_.value, 5000) != WAIT_OBJECT_0) return;
-        if (directory.empty() || !directory.is_absolute() ||
-            !directory.filename().wstring().starts_with(L"shgrep-repl-")) return;
+        const bool removable = !directory.empty() && directory.is_absolute() &&
+                               directory.filename().wstring().starts_with(L"shgrep-repl-");
+        if (process_.value && WaitForSingleObject(process_.value, 5000) != WAIT_OBJECT_0) {
+            // The worker still holds its mapped code. Remove the directory once every session is gone.
+            if (removable) defer_directory_removal(directory);
+            return;
+        }
+        if (!removable) return;
         std::error_code ec;
         std::filesystem::remove_all(directory, ec);
     }
@@ -1350,6 +1431,9 @@ struct Session {
     int64_t idle_reset_ms = 0;
     Clock::time_point idle_since = Clock::now();
     bool reset_while_idle = false;
+    // Requests that already resolved to this session and are about to take its lock; eviction
+    // skips them so one id never ends up with two live workers.
+    std::atomic<int> pending{0};
     // Declared last so the thread stops before the worker and mutex are destroyed.
     std::jthread idle_reaper;
 
@@ -1587,13 +1671,12 @@ public:
             }
         }
         const auto properties = method_properties(method);
-        // One string where the schema wants a list (roots: "C:/repo") becomes a one-item list: agents write it that way,
-        //   and the backend's type error escaped the cell and reset the session.
+        // MCP clients sometimes send numbers, flags and lists as strings.
         for (auto& [key, value] : arguments) {
             const auto property = properties.find(key);
-            if (property == properties.end() || !std::holds_alternative<std::string>(value.value) || value.string().empty()) continue;
+            if (property == properties.end()) continue;
             const J* type = property->second.get("type");
-            if (type && std::holds_alternative<std::string>(type->value) && type->string() == "array") value = J::Array{value};
+            if (type && std::holds_alternative<std::string>(type->value)) (void)coerce_quoted_value(key, type->string(), value);
         }
         // Native aliases/special parameters are resolved above; backend validation remains authoritative.
         // Keys the dispatcher owns, not the method: the direct lsp tool injects timeout_ms for every method it runs, and
@@ -1820,8 +1903,9 @@ J semantic_help(const J& options, const SearchContext& context) {
 } // namespace
 
 std::string tool_manual(const SearchContext& context, bool brief) {
-    // SHGREP_TOOLSET=compact: one line per listed tool and no repeated rule (about 600 characters against 1,695). The
-    // instructions are resent with every model request; the full manual below stays behind help topic manual.
+    // The compact profile (the default, and SHGREP_TOOLSET=compact): one line per listed tool and no repeated rule,
+    // about 600 characters against 1,695. The instructions are resent with every model request; the full manual below
+    // stays behind help topic manual.
     // CONTRACT: every toolset's instructions carry the call-cost rule (batch independent calls, read the needed ranges,
     //   never re-read shown lines), worded for its tools. Why: turn count explained 84% of the variance in agent cost
     //   against 4% for observation size (arXiv 2610.15093); hand-written rules against re-reads and repeated work cut
@@ -1840,11 +1924,15 @@ std::string tool_manual(const SearchContext& context, bool brief) {
                "read the ranges you need (about 30-80 lines each) rather than whole files, and do not re-read lines "
                "an earlier result showed.";
     if (context.repl_only)
-        return "One tool, mcp__shgrep__repl (a result's text is content[0].text). "
+        return "Use mcp__shgrep__repl first for workspace search and reads. Use built-in search or file reads only "
+               "when REPL cannot supply the evidence. Read the returned text in content. "
                "Batch known operations in calls. For a question in words, use investigate with question. "
                "For a known pattern, use fs.search with pattern, intent and output=lines. "
                "Use fs.read_file with path, offset and limit. Add code only when it combines dependent operations "
                "or filters the batch via s.batch(). Return the final expression without a semicolon, or print it. "
+               "Loom reranks batches by their first intent; low scores are dropped. Set rerank_query to name the task explicitly. "
+               "With code, return a Value holding an "
+               "array of excerpts, or a vector of Values, as the final expression. "
                "For exact fields, use a named help call with arguments.topic set to the method. "
                "Each repl request resends the whole conversation: put every independent call in one batch, read the "
                "ranges you need (about 30-80 lines each) rather than whole files, and do not re-read lines an earlier "
@@ -1934,7 +2022,8 @@ std::string tool_manual(const SearchContext& context, bool brief) {
                 "In repl, s::<3::info(\"quick\") gives examples; s::<3::info(\"lsp.read_symbol\") gives method help. "
                 "Facade calls also accept s::<3::group~>operation(...); <3 is decoration. "
                 "Omit the final expression's semicolon to return a value; session_id keeps declarations. "
-                "Native cells have OS access; compiler errors, cancellation, timeout during execution or worker failure discard declarations. After a compiler error, retry corrected code with the same session_id and include required headers/declarations; earlier cells are not replayed. "
+                "Native cells have OS access. Corrected cells can reuse earlier declarations unless the reply reports a worker reset. "
+                "After a reset, resend the needed declarations. On Windows, keep paths as std::filesystem::path for I/O and use u8string() for display. "
                 "Keep shgrep.exe, shgrep-compiler.dll, shgrep.dat and (Windows) orc_rt-x86_64.lib from one build together. "
                 "Direct lsp does not need the compiler DLL; language servers and project dependencies must be installed locally.\n";
     }
@@ -2242,6 +2331,7 @@ J run_lsp_tool(const J& arguments, const SearchContext& context,
     if (name.empty())
         throw UsageError("lsp requires method. Example: {\"method\":\"lsp.find_symbol\",\"arguments\":"
                          "{\"name_path_pattern\":\"Foo\",\"relative_path\":\"src\"}}; method=help lists the methods");
+    require_loom(request_deadline(Clock::time_point::max()), cancelled);
     const int64_t timeout = lsp_request_timeout_ms(arguments, context, cancelled);
     const Control control{request_deadline(Clock::now() + std::chrono::milliseconds(timeout)), cancelled};
     const RequestDeadline deadline(control.deadline);
@@ -2458,8 +2548,9 @@ J repl_tool_definition(const SearchContext& context) {
         // refused calls in 4 Harbor trials (calls[].name/tool/op, fields beside method, top-level method or help),
         // against none in 8 trials with the example (repl-integrated-19331-6376 against compiled-fix-23926-31851).
         tool["description"] =
-            "Batch named operations in calls; each call is {\"method\":...,\"arguments\":{...}} and every result "
-            "returns in order. A question in words: investigate with question. A known pattern: fs.search with pattern, "
+            "First tool for workspace search and reads. Batch named operations in calls; each call is "
+            "{\"method\":...,\"arguments\":{...}}. Set rerank_query to rerank read evidence with Loom; low scores are dropped. "
+            "A question in words: investigate with question. A known pattern: fs.search with pattern, "
             "intent and output=lines. Read: fs.read_file with path, offset, limit. A symbol: lsp.read_symbol with "
             "name_path and path. A method's fields: {\"method\":\"help\",\"arguments\":{\"topic\":\"fs.search\"}}. "
             "Example: {\"calls\":[{\"method\":\"investigate\",\"arguments\":{\"question\":\"where the swapchain is "
@@ -2472,6 +2563,8 @@ J repl_tool_definition(const SearchContext& context) {
         "Arguments are {key, value} pairs: s.fs.search({{\"pattern\",\"Foo\"},{\"intent\",\"where Foo is created\"}}).";
     std::get<J::Object>(properties.at("preview_bytes").value)["description"] =
         "Optional wire budget for read output. Use instead of truncate for saved pages and continue.";
+    std::get<J::Object>(properties.at("rerank_query").value)["description"] =
+        "Task in words. Loom reorders 2-32 successful read results. For code, return a Value array or a vector of Values.";
     properties["truncate"] = J::Object{{"type", "boolean"},
         {"description", "Default true. Use Cloudflare's result cap of roughly 6,000 tokens. False keeps full output."}};
     properties["continue"] = J::Object{{"type", "string"}, {"description", "Retrieve a saved page without executing code."}};
@@ -2531,10 +2624,14 @@ J files_tool_definition(const SearchContext& context) {
     };
     J::Object properties{
         {"op", J::Object{{"type", "string"}, {"enum", std::move(ops)}}},
-        {"path", text("File or folder, relative to the first root, or absolute.")},
+        {"path", text("File or folder, relative to the first root, or absolute. bytes: the one file or folder to scan.")},
         {"glob", text("find: \"**/*Controller.cs\".")},
         {"substring", text("find: part of the file name.")},
         {"pattern", text("bytes: hex, such as 4d5a.")},
+        // Declared with their types: undeclared fields arrived as quoted text ("48", "[\"a\"]") in live calls.
+        {"roots", J::Object{{"type", "array"}, {"items", J::Object{{"type", "string"}}},
+                            {"description", "bytes: several files or folders to scan in one call."}}},
+        {"context_bytes", J::Object{{"type", "integer"}, {"description", "bytes: bytes shown around each match, 0-1024."}}},
     };
     if (!context.read_only) {
         properties.emplace("content", text("write: the whole file text."));
@@ -2620,7 +2717,8 @@ constexpr PlainAlias plain_aliases[] = {
     {"search", "-B", "before_lines"}, {"search", "-A", "after_lines"}, {"search", "before_context", "before_lines"},
     {"search", "after_context", "after_lines"}, {"search", "ignore_case", "case_insensitive"},
     {"search", "-i", "case_insensitive"}, {"search", "type", "types"},
-    {"search_bytes", "limit", "max_results"},
+    {"search_bytes", "limit", "max_results"}, {"search_bytes", "file", "path"}, {"search_bytes", "file_path", "path"},
+    {"search_bytes", "relative_path", "path"}, {"search_bytes", "context", "context_bytes"},
     {"find_files", "name", "substring"}, {"find_files", "query", "substring"}, {"find_files", "limit", "max_results"},
     {"find_files", "type", "types"},
     {"read_file", "file", "path"}, {"read_file", "file_path", "path"}, {"read_file", "relative_path", "path"},
@@ -2659,13 +2757,20 @@ void normalize_plain_arguments(const std::string& name, const J::Object& propert
             for (const auto& item : *items) if (std::holds_alternative<std::string>(item.value)) out.push_back(item.string());
         return out;
     };
-    // paths is a display enum (absolute|relative) on search and find_files; a list of folders means the scope.
-    if (name == "search" || name == "find_files") {
-        if (const auto it = args.find("paths"); it != args.end() && std::holds_alternative<J::Array>(it->second.value)) {
-            const auto folders = strings_of(it->second);
-            J value = it->second;
-            if (name == "search" && folders.size() == 1) move_to("paths", "path", J(folders.front()));
-            else move_to("paths", "roots", std::move(value));
+    // paths is a display enum (absolute|relative) on search, search_bytes and find_files; a list of files or folders
+    // means the scope: one is path (search, search_bytes), more are roots. A list may arrive as JSON text.
+    if (name == "search" || name == "search_bytes" || name == "find_files") {
+        if (const auto it = args.find("paths"); it != args.end()) {
+            if (auto parsed = json_array_text(it->second)) {
+                it->second = std::move(*parsed);
+                accepted.push_back("paths JSON text->list");
+            }
+            if (std::holds_alternative<J::Array>(it->second.value)) {
+                const auto folders = strings_of(it->second);
+                J value = it->second;
+                if (name != "find_files" && folders.size() == 1) move_to("paths", "path", J(folders.front()));
+                else move_to("paths", "roots", std::move(value));
+            }
         }
     }
     // find_files lists the filesystem only: a path, root or directory is its scope (roots).
@@ -2701,6 +2806,16 @@ void normalize_plain_arguments(const std::string& name, const J::Object& propert
         if (name == drop.tool && !properties.contains(drop.alias) && args.erase(drop.alias))
             ignored.push_back(std::string(drop.alias) + " (always on)");
     if (name == "search") {
+        // Claude Code Grep's offset skips leading results; search has no skip, so only 0 (skip nothing) is a no-op.
+        // Refusing offset 0 cost an agent a turn (live, 2026-11-29); other values stay refused.
+        if (const auto it = args.find("offset"); it != args.end() && !properties.contains("offset")) {
+            const J& value = it->second;
+            if ((std::holds_alternative<int64_t>(value.value) && value.integer() == 0) ||
+                (std::holds_alternative<std::string>(value.value) && value.string() == "0")) {
+                args.erase(it);
+                ignored.push_back("offset (0 skips nothing)");
+            }
+        }
         // ripgrep and Claude Code Grep output names.
         if (const auto it = args.find("output"); it != args.end() && std::holds_alternative<std::string>(it->second.value)) {
             static const std::map<std::string, std::string> outputs{{"content", "lines"}, {"files_with_matches", "files"},
@@ -2746,11 +2861,12 @@ void normalize_plain_arguments(const std::string& name, const J::Object& propert
         args.emplace("edits", J::Array{J(std::move(edit))});
         accepted.push_back("old_string/new_string->edits");
     }
-    // One value where the field takes a list, and a one-item list where it takes one value.
+    // Quoted numbers, flags and lists (coerce_quoted_value), and a one-item list where the field takes one value.
     for (auto& [key, value] : args) {
         const std::string type = type_of(properties, key);
-        if (type == "array" && std::holds_alternative<std::string>(value.value)) value = J::Array{value};
-        else if (type == "string" && std::holds_alternative<J::Array>(value.value) && value.array().size() == 1 &&
+        if (std::holds_alternative<std::string>(value.value)) {
+            if (auto note = coerce_quoted_value(key, type, value); !note.empty()) accepted.push_back(std::move(note));
+        } else if (type == "string" && std::holds_alternative<J::Array>(value.value) && value.array().size() == 1 &&
                  std::holds_alternative<std::string>(value.array().front().value)) {
             J single = value.array().front();
             value = std::move(single);
@@ -3639,6 +3755,80 @@ std::optional<std::string> repl_batch_text(const J& rows) {
     return text;
 }
 
+std::string rerank_repl_output(J& result, const std::string& query, bool named_batch,
+                               const std::shared_ptr<std::atomic_bool>& cancelled) {
+    const auto ignored = [](const std::string& reason) {
+        return "[rerank_query ignored: " + reason + "; original output order kept]\n";
+    };
+    auto& reply = std::get<J::Object>(result.value);
+    auto found = reply.find("structured_result");
+    auto* rows = found == reply.end() ? nullptr : std::get_if<J::Array>(&found->second.value);
+    if (!rows) return ignored("return an array of evidence records");
+    if (rows->size() < 2) return {};
+    if (rows->size() > 32) return ignored("select at most 32 evidence records");
+    if (const J* writes = result.get("completed_writes"); writes && writes->integer() > 0)
+        return ignored("the request completed writes");
+
+    std::vector<std::string> encoded_rows;
+    std::vector<RankCandidate> candidates;
+    encoded_rows.reserve(rows->size());
+    candidates.reserve(rows->size());
+    try {
+        for (const J& row : *rows) {
+            const J* evidence = named_batch ? row.get("result") : &row;
+            if (!evidence) return ignored("the batch contains an error");
+            const auto* text = std::get_if<std::string>(&evidence->value);
+            if (!text) {
+                // Bound serialization for structured records. The reranker sees at most 2,000 bytes per record.
+                value_bytes(*evidence, 16 * 1024);
+                text = &encoded_rows.emplace_back(evidence->dump());
+            }
+            candidates.push_back({{}, 0, 0, *text, {}});
+        }
+    } catch (const std::exception& error) {
+        return ignored(error.what());
+    }
+    Ranker ranker(query);
+    auto ranked = ranker.rerank_output(candidates, cancelled);
+    // A reranker failure is not softened: the caller sees the Loom reason and gets no reordered output.
+    if (!ranked) throw std::runtime_error("reranker required: " + ranked.error().message);
+    J::Array reordered;
+    reordered.reserve(rows->size());
+    for (const auto& entry : *ranked) reordered.push_back(std::move((*rows)[entry.index]));
+    *rows = std::move(reordered);
+    const Json report = ranker.report();
+    const int64_t scored = report.get("rerank_scored") ? report.get("rerank_scored")->integer() : 0;
+    const int64_t dropped = report.get("rerank_dropped") ? report.get("rerank_dropped")->integer() : 0;
+    std::string note = "[Loom reranked " + std::to_string(scored) + " evidence records";
+    if (dropped > 0) {
+        const Json* min = report.get("rerank_min");
+        const std::string threshold = min && std::holds_alternative<double>(min->value)
+            ? std::to_string(std::get<double>(min->value)) : std::string("the threshold");
+        note += ", dropped " + std::to_string(dropped) + " below score " + threshold;
+    }
+    note += "]\n";
+    return note;
+}
+
+// A batch's first nonblank intent names the whole batch; mixed per-call intents no longer skip reranking.
+std::string repl_batch_intent(const J& arguments) {
+    const J* calls = arguments.get("calls");
+    const auto* batch = calls ? std::get_if<J::Array>(&calls->value) : nullptr;
+    if (!batch || batch->size() < 2) return {};
+    std::string query;
+    for (const auto& call : *batch) {
+        const J* fields = call.get("arguments");
+        for (const char* key : {"intent", "question"}) {
+            const J* value = fields ? fields->get(key) : call.get(key);
+            const auto* text = value ? std::get_if<std::string>(&value->value) : nullptr;
+            if (!text || text->find_first_not_of(" \t\r\n") == std::string::npos) continue;
+            if (text->size() > 4096) return {};
+            if (query.empty()) query = *text;
+        }
+    }
+    return query;
+}
+
 J normalize_repl_shape(const J& arguments, std::string& note) {
     if (!std::holds_alternative<J::Object>(arguments.value)) return arguments;
     J::Object args = arguments.object();
@@ -3775,6 +3965,8 @@ J run_repl(const J& arguments, const SearchContext& context, const std::shared_p
     if (input && (context.code_mode || batch) && input->string().find_first_not_of(" \t\r\n") == std::string::npos)
         throw UsageError("repl requires a nonblank C++ code cell");
     if (input && input->string().size() > max_code) fail("REPL code exceeds 256 KiB");
+    // Hard stop: in the GPU build no tool runs while Loom is down; the failure names the reason.
+    require_loom(request_deadline(Clock::time_point::max()), cancelled);
     // Both modes compile C++; object-literal facade arguments ({key: value}) are rewritten to the facade's pair lists.
     size_t literal_rewrites = 0;
     const std::string code = !input ? std::string{}
@@ -3806,6 +3998,7 @@ J run_repl(const J& arguments, const SearchContext& context, const std::shared_p
     // Literal help consults only the tool registry. An explicit idle setting still needs the session lock.
     if (direct && direct->help_topic && idle_reset < 0) return help_reply(*direct);
     if (!context.repl_state) fail("REPL session storage is unavailable");
+    const size_t max_sessions = repl_session_limit();
     std::shared_ptr<Session> session;
     // A full table closes its least recently used idle session for a new id. Sessions were never removed, so the
     // ninth session_id of a process was refused until shgrep restarted (2026-11-24 report). The closed session is
@@ -3822,6 +4015,7 @@ J run_repl(const J& arguments, const SearchContext& context, const std::shared_p
                 Clock::time_point oldest_idle{};
                 for (auto it = sessions.begin(); it != sessions.end(); ++it) {
                     // A session whose lock is held is running a request (or its idle reset); it stays.
+                    if (it->second->pending.load(std::memory_order_relaxed) > 0) continue;
                     std::unique_lock busy(it->second->mutex, std::try_to_lock);
                     if (!busy) continue;
                     if (oldest == sessions.end() || it->second->idle_since < oldest_idle) {
@@ -3844,10 +4038,16 @@ J run_repl(const J& arguments, const SearchContext& context, const std::shared_p
                 session_note += "[REPL session " + id + " was closed earlier to admit another session; saved "
                                 "declarations were cleared]\n";
             found = sessions.emplace(id, std::make_shared<Session>()).first;
+            found->second->read_snapshots->owner = id;
         }
         session = found->second;
+        session->pending.fetch_add(1, std::memory_order_relaxed);
     }
     closed_session.reset();
+    struct PendingRequest {
+        Session& session;
+        ~PendingRequest() { session.pending.fetch_sub(1, std::memory_order_relaxed); }
+    } pending_request{*session};
     std::unique_lock lock(session->mutex, std::defer_lock);
     while (!lock.try_lock_for(std::chrono::milliseconds(10))) control.check();
     control.check();
@@ -4049,6 +4249,8 @@ J run_repl(const J& arguments, const SearchContext& context, const std::shared_p
             suffix += "\nRetry corrected code with the same session_id and required headers and declarations.";
         const std::string message = error + (output.empty() ? "" : "\n" + output) + suffix;
         if (compiler_reset) throw ReplCompilerFailure(message);
+        // A cell the agent fixes with its next call (an include this build cannot provide) is a usage refusal.
+        if (const J* usage = result.get("usage"); usage && usage->boolean()) throw UsageError(message);
         const J* error_code = result.get("error_code");
         if (error_code && std::holds_alternative<std::string>(error_code->value) && error_code->string() == "index_warming") {
             const J* details = result.get("error_data");

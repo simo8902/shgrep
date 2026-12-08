@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include "repl.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <functional>
@@ -22,6 +23,9 @@ struct RegexCompileFailure : std::runtime_error {
 //   Paths deleted by other programs are not tracked; they age out like any other unused record.
 struct ReadSnapshots {
     static constexpr size_t max_paths = 16384;
+    // The REPL session id these reads belong to, named in a refused edit; empty for direct tools and the default
+    // REPL session. Written once, when a named session is created and before any request uses it.
+    std::string owner;
     void remember(const std::wstring& key, const std::string& sha256) {
         std::lock_guard lock(mutex_);
         if (auto found = hashes_.find(key); found != hashes_.end()) {
@@ -87,12 +91,13 @@ struct SearchContext {
     // --read-only: the write tools (edit_file, write_file, move_file, create_directory) are neither listed nor run, and
     // the live index, which writes index files and sync cookies into the workspace, stays off.
     bool read_only = false;
-    // SHGREP_TOOLSET=compact (read once at startup, before the first tools/list): tools/list shows search, read_file,
-    // edit_file, lsp, files (one tool for the listing, metadata and write operations, chosen by op) and repl, the
-    // server instructions are one line per tool, and a ranked search names each hunk's enclosing block and shows the
-    // best small blocks whole. Every flat tool name stays callable; only the listing and those answers change.
+    // The default listing, and SHGREP_TOOLSET=compact (read once at startup, before the first tools/list): tools/list
+    // shows search, read_file, edit_file, lsp, files (one tool for the listing, metadata and write operations, chosen
+    // by op) and repl, the server instructions are one line per tool, and a ranked search names each hunk's enclosing
+    // block and shows the best small blocks whole. Every flat tool name stays callable; only the listing and those
+    // answers change.
     bool compact_toolset = false;
-    bool repl_only = false;  // MCP exposes only repl.
+    bool repl_only = false;  // SHGREP_TOOLSET=repl or code: MCP lists and accepts only repl.
     bool code_mode = false;  // The repl tool requires a compiled C++ cell.
     // MCP server (on unless --no-live-index or --read-only): the workspace (the first root) has a watched index, and
     // searches there use it unless they pass index: false; other roots are walked. False for the one-shot CLI,
@@ -120,6 +125,25 @@ struct SearchContext {
     // Opt-in: keep semantic batching/edits, prohibit external checks and worker exec.
     bool code_work_only = false;
 };
+
+// The host opens a session in one workspace. Make that workspace the primary root: promote a configured root that
+// contains the process working directory, or add the directory when the configuration does not list it. The first
+// root drives REPL paths, relative tool paths and the live index, so it must be the workspace the user opened.
+inline void prefer_workspace_root(SearchContext& context) {
+    std::error_code error;
+    const std::filesystem::path current = std::filesystem::current_path(error);
+    if (error) return;
+    for (auto root = context.allowed_roots.begin(); root != context.allowed_roots.end(); ++root) {
+        error.clear();
+        const std::filesystem::path relative = std::filesystem::relative(current, *root, error);
+        if (error || relative.empty() || relative.is_absolute()) continue;
+        if (*relative.begin() == std::filesystem::path("..")) continue;
+        if (root != context.allowed_roots.begin())
+            std::rotate(context.allowed_roots.begin(), root, root + 1);
+        return;
+    }
+    context.allowed_roots.insert(context.allowed_roots.begin(), current);
+}
 
 // A large text-search result kept in a temporary file instead of memory. The MCP server writes it to the client in
 // pieces; only plain tools called without max_output_bytes ever produce one.

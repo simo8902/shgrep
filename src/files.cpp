@@ -389,6 +389,17 @@ std::vector<Root> configured_roots(const SearchContext& context) {
     return roots;
 }
 
+std::string configured_root_list(const std::vector<Root>& roots) {
+    std::string out;
+    for (const auto& root : roots) {
+        std::string text;
+        if (!try_utf8(root.lexical, text)) text = "<path not representable as UTF-8>";
+        if (!out.empty()) out += ", ";
+        out += text;
+    }
+    return out;
+}
+
 // A path below a configured root, held as its components; nothing is resolved until it is opened.
 struct Target {
     std::wstring root;
@@ -464,7 +475,7 @@ Target resolve(const SearchContext& context, const std::string& text) {
                 rest = normal.substr(form->size());
             }
         }
-        if (target.root.empty()) fail("path \"" + text + "\" is outside the configured roots");
+        if (target.root.empty()) fail("path \"" + text + "\" is outside the configured roots (" + configured_root_list(roots) + ")");
     } else {
         target.root = roots.front().lexical;
         rest = path_text(path);
@@ -510,7 +521,7 @@ Target resolve(const SearchContext& context, const std::string& text) {
                 rest = normal.substr(form->size());
             }
         }
-        if (target.root.empty()) fail("path \"" + text + "\" is outside the configured roots");
+        if (target.root.empty()) fail("path \"" + text + "\" is outside the configured roots (" + configured_root_list(roots) + ")");
     } else {
         target.root = roots.front().lexical;
         rest = raw;
@@ -876,18 +887,6 @@ std::string eol_name(const TextFile& f) {
     if (f.lf) out += std::string(out.empty() ? "" : ", ") + "lf " + std::to_string(f.lf);
     if (f.cr) out += std::string(out.empty() ? "" : ", ") + "cr " + std::to_string(f.cr);
     return "mixed (" + out + ")";
-}
-
-// Every CRLF or lone LF in s becomes eol; a lone CR is kept.
-std::string replace_newlines(std::string_view s, std::string_view eol) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') { out += eol; ++i; }
-        else if (s[i] == '\n') out += eol;
-        else out.push_back(s[i]);
-    }
-    return out;
 }
 
 // ---- Output budget ----
@@ -1397,9 +1396,9 @@ void render_intent_lines(std::string& out, const Target& target, const std::stri
     }
     Ranker ranker(intent);
     ranker.set_per_file(0);  // every window is the same file; the line budget below bounds the output
-    // The meaning index holds LSP code files only; other files rank by BM25 alone. A model still loading must not
-    // block the first intent read: BM25 answers now, dense scoring joins once the background load is ready.
-    bool dense = embed_built() && embedder_ready() && lsp_read_required(native_path(utf8(target.full(target.parts.size()))), {});
+    // The meaning index holds LSP code files only; other files rank by BM25 alone. A Loom failure fails this read
+    // (require_loom stops the tool call first); while the index is still building, BM25 answers and the note says so.
+    bool dense = embed_built() && lsp_read_required(native_path(utf8(target.full(target.parts.size()))), {});
     if (dense)
         ranker.set_dense(meaning_hunk_scorer(intent, context, request_deadline(Clock::time_point::max())),
                          meaning_weight_for(intent));
@@ -1415,7 +1414,21 @@ void render_intent_lines(std::string& out, const Target& target, const std::stri
             return ranker.rank(candidates, cancelled);
         }
     }();
+    const Json rank_report = ranker.report();
+    const int64_t rerank_scored = rank_report.get("rerank_scored") ? rank_report.get("rerank_scored")->integer() : 0;
+    const int64_t rerank_dropped = rank_report.get("rerank_dropped") ? rank_report.get("rerank_dropped")->integer() : 0;
+    const auto score_text = [&](const char* key) {
+        const Json* value = rank_report.get(key);
+        if (!value) return std::string("the rerank threshold");
+        if (const auto* real = std::get_if<double>(&value->value)) return "score " + std::to_string(*real);
+        if (const auto* whole = std::get_if<int64_t>(&value->value)) return "score " + std::to_string(*whole);
+        return std::string("the rerank threshold");
+    };
     if (ranked.empty() || (!dense && std::none_of(ranked.begin(), ranked.end(), [](const Ranked& pick) { return pick.score > 0; }))) {
+        if (rerank_dropped > 0)
+            out += "[intent: Loom dropped all " + std::to_string(rerank_dropped) + " candidate windows below " +
+                   score_text("rerank_min") + "; lower SHGREP_RERANK_MIN or read without intent]\n";
+        else
         out += "[intent: no line of this file contains the intent's words; read without intent for source text, or "
                "pass offset/limit for a raw window]\n";
         return;
@@ -1466,11 +1479,14 @@ void render_intent_lines(std::string& out, const Target& target, const std::stri
         i = end;
     }
     const RankCandidate& best = candidates[ranked.front().index];
-    out += "[intent: showed " + std::to_string(shown) + " of " + std::to_string(line_count) + " lines in " +
-           std::to_string(windows_used) + (windows_used == 1 ? " window" : " windows") + ", ranked by " +
-           (dense ? "meaning + BM25" : "BM25") + "; best match lines " + std::to_string(best.first_line) + "-" +
-           std::to_string(best.last_line) + ". For more, pass offset/limit for a raw window or read a symbol with "
-           "lsp method=lsp.read_symbol]\n";
+    std::string note = "[intent: showed " + std::to_string(shown) + " of " + std::to_string(line_count) + " lines in " +
+                       std::to_string(windows_used) + (windows_used == 1 ? " window" : " windows") + ", ranked by " +
+                       (dense ? "meaning + BM25" : "BM25");
+    if (rerank_scored > 0) note += ", reranked by Loom";
+    if (rerank_dropped > 0) note += ", dropped " + std::to_string(rerank_dropped) + " below " + score_text("rerank_min");
+    note += "; best match lines " + std::to_string(best.first_line) + "-" + std::to_string(best.last_line) +
+            ". For more, pass offset/limit for a raw window or read a symbol with lsp method=lsp.read_symbol]\n";
+    out += note;
 }
 
 // "json" (default) or "compact"/"outline": how a symbol overview is shown.
@@ -4091,11 +4107,6 @@ Json move_file_unlocked(const Json& args, const SearchContext& context, const Ca
     return Json::Object{{"text", std::move(out)}, {"files", std::move(moved_files)}};
 }
 
-Json move_file(const Json& args, const SearchContext& context) {
-    std::lock_guard lock(write_mutex());
-    return move_file_unlocked(args, context);
-}
-
 Json create_directory(const Json& args, const SearchContext& context, const CancelFlag& cancelled = {}) {
     check_cancelled(cancelled);
     const Target target = resolve(context, string_arg(args, "path"));
@@ -4721,9 +4732,14 @@ void require_read_snapshot(const SearchContext& context, const fs::path& path,
     if (explicit_sha_guard) return;  // The ordinary expected_sha256 check validates this guard under the write lock.
     if (!context.read_snapshots) fail("read history is unavailable; supply expected_sha256");
     const std::string remembered = context.read_snapshots->find(snapshot_key(path));
-    if (remembered.empty())
-        fail("read the file in this session (or read it again: its read record expired) or supply expected_sha256 "
-             "before editing; nothing was written");
+    if (remembered.empty()) {
+        // Each named REPL session keeps its own reads; an agent that switched session ids needs to know which one.
+        const std::string& owner = context.read_snapshots->owner;
+        fail("no read of this file is recorded in " +
+             (owner.empty() ? std::string("direct tools or the default REPL session") : "REPL session " + owner) +
+             " (reads in other REPL sessions do not count, and old records expire); read it here, or supply "
+             "expected_sha256, before editing; nothing was written");
+    }
     if (remembered != sha256)
         fail("file changed since it was read in this session; read it again; nothing was written");
 }
@@ -4879,11 +4895,12 @@ std::vector<std::string> source_paths(const SearchContext& context, const std::s
     if (!target.parts.empty()) fail("LSP workspace must be a configured root");
     Handle directory = open_root(target);
     std::vector<std::string> paths;
-    std::function<void(HANDLE, const std::wstring&, const std::string&, std::shared_ptr<const IgnoreScope>)> walk;
+    std::function<void(HANDLE, const std::wstring&, const std::string&, std::shared_ptr<const IgnoreScope>, size_t)> walk;
     walk = [&](HANDLE handle, const std::wstring& absolute, const std::string& relative,
-               std::shared_ptr<const IgnoreScope> scope) {
+               std::shared_ptr<const IgnoreScope> scope, size_t depth) {
         if (cancelled && cancelled->load()) fail("LSP request cancelled");
         if (Clock::now() >= deadline) fail("LSP synchronization timed out");
+        if (depth > 256) fail("source directory depth exceeds 256");
         std::vector<uint64_t> buffer((64 * 1024) / sizeof(uint64_t));
         std::vector<DirEntry> entries;
         if (!list_directory(handle, buffer, entries)) fail("cannot enumerate LSP workspace: " + root);
@@ -4908,7 +4925,7 @@ std::vector<std::string> source_paths(const SearchContext& context, const std::s
                 bool denied = false;
                 Handle sub(open_relative(handle, e.name, true, denied));
                 if (!sub) fail("cannot enumerate LSP directory: " + child);
-                walk(sub.h, join_path(absolute, e.name), child, scope);
+                walk(sub.h, join_path(absolute, e.name), child, scope, depth + 1);
             } else {
                 const std::string ext = language_extension(std::filesystem::path(e.name));
                 if (extensions.empty() || std::find(extensions.begin(), extensions.end(), ext) != extensions.end()) {
@@ -4920,7 +4937,7 @@ std::vector<std::string> source_paths(const SearchContext& context, const std::s
             }
         }
     };
-    walk(directory.h, target.root, "", nullptr);
+    walk(directory.h, target.root, "", nullptr, 0);
     std::sort(paths.begin(), paths.end());
     return paths;
 #endif
@@ -5303,7 +5320,15 @@ Json run_file_tool(const std::string& name, const Json& arguments, const SearchC
                                     "paths_exclude_glob", "occurrence_ids", "expected_count", "start_line", "end_line"})
                 if (arguments.get(key)) fail(std::string(key) + " requires a content or line edit operation");
         const bool semantic = !content && operation != "text" && (operation != "auto" || arguments.get("name_path"));
-        if (content) result = content_edit(arguments, context, cancelled);
+        // A code file's lines between symbols (blank lines, stray comments) are deleted by line number through its
+        // language server, which refuses a range that touches a symbol. Other line edits of code stay refused.
+        const auto code_line_delete = [&] {
+            if (operation != "delete_lines" || bool_arg(arguments, "allow_text_fallback", false)) return false;
+            const SourceText descriptor = source_descriptor(context, string_arg(arguments, "path"));
+            return lsp_required(descriptor.path, descriptor.root);
+        };
+        if (content && code_line_delete()) result = lsp_edit(arguments, context, cancelled);
+        else if (content) result = content_edit(arguments, context, cancelled);
         else if (semantic) {
             if (arguments.get("edits")) fail("semantic edits do not accept text edits");
             if (operation != "rename" && arguments.get("new_name")) fail("new_name requires operation=rename");

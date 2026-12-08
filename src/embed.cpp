@@ -1,48 +1,31 @@
 #include "embed.hpp"
 
-#include <algorithm>
-#include <cmath>
-#include <condition_variable>
-#include <cstdlib>
-#include <string>
-#include <deque>
-#include <filesystem>
-#include <initializer_list>
-#include <mutex>
-#include <thread>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #if SHGREP_EMBED
-#include "llama.h"
+#include "native_unicode.hpp"
+#include "rank.hpp"
+#include "repl_ipc.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <filesystem>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <winsock2.h>
+#include <windows.h>
 #endif
 
 namespace shgrep {
 #if !SHGREP_EMBED
-#if defined(_WIN32)
-// The GPU build is Windows-only; say so rather than sending a Linux user to a build that does not exist.
-constexpr std::string_view no_meaning_search =
-    "this shgrep build has no meaning search (portable build); use the GPU build for it";
-#else
-constexpr std::string_view no_meaning_search =
-    "this Linux build has no meaning search (GPU embedding is not ported); ranked searches use BM25 only";
-#endif
-bool embed_built() { return false; }
-void start_embedder() {}
-bool embedder_ready() { return false; }
-void embed_finish_loading(std::chrono::milliseconds) {}
-std::string embedder_state() { return
-#if defined(_WIN32)
-    "off (portable build: no embedding model)";
-#else
-    "off (Linux build: no GPU embedding)";
-#endif
+namespace {
+constexpr std::string_view no_meaning_search = "this build has no Loom meaning search; build with SHGREP_EMBED=ON";
 }
+bool embed_built() { return false; }
+std::string require_loom(EmbedClock::time_point, const std::shared_ptr<std::atomic_bool>&) { return {}; }
+bool embedder_ready() { return false; }
+std::string embedder_state() { return "off (portable build)"; }
 size_t embed_dimensions() { return 0; }
 std::string embed_model_identity() { return {}; }
 std::vector<float> embed_query(std::string_view, EmbedClock::time_point, const std::shared_ptr<std::atomic_bool>&) {
@@ -52,558 +35,486 @@ std::vector<std::vector<float>> embed_documents(const std::vector<EmbedDocument>
                                                 const std::shared_ptr<std::atomic_bool>&) {
     throw EmbedFailure(std::string(no_meaning_search));
 }
+std::vector<double> embed_rerank(std::string_view, const std::vector<EmbedDocument>&, EmbedClock::time_point,
+                                const std::shared_ptr<std::atomic_bool>&) {
+    throw EmbedFailure(std::string(no_meaning_search));
+}
 #else
-std::string file_sha256(const std::filesystem::path& path);  // files.hpp; declared here to keep this file self-contained
-
 namespace {
-namespace fs = std::filesystem;
-
-std::string narrow(const std::wstring& text) {
-    if (text.empty()) return {};
-    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(std::max(size, 0)), '\0');
-    if (size > 0)
-        WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
-    return out;
+std::string setting(const wchar_t* name) {
+    constexpr DWORD capacity = 8192;
+    std::wstring value(capacity, L'\0');
+    const DWORD length = GetEnvironmentVariableW(name, value.data(), capacity);
+    if (!length) return {};
+    if (length >= capacity) throw EmbedFailure("Loom environment setting is too long");
+    value.resize(length);
+    return unicode::utf8(value);
 }
 
-std::wstring widen(const std::string& text) {
-    if (text.empty()) return {};
-    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(std::max(size, 0)), L'\0');
-    if (size > 0) MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
-    return out;
-}
-
-std::string win32_message(DWORD code) {
-    wchar_t* buffer = nullptr;
-    const DWORD size = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                                      nullptr, code, 0, reinterpret_cast<wchar_t*>(&buffer), 0, nullptr);
-    std::wstring text = size && buffer ? std::wstring(buffer, size) : std::wstring();
-    if (buffer) LocalFree(buffer);
-    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ' || text.back() == L'.'))
-        text.pop_back();
-    return "Win32 error " + std::to_string(code) + (text.empty() ? "" : ": " + narrow(text));
-}
-
-fs::path exe_folder() {
-    std::wstring path(32768, L'\0');
-    const DWORD size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!size || size >= path.size()) throw EmbedFailure("cannot find shgrep.exe's own folder (" + win32_message(GetLastError()) + ")");
-    path.resize(size);
-    return fs::path(path).parent_path();
-}
-
-// An environment variable as UTF-8; empty when unset.
-std::string env_text(const wchar_t* name) {
-    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
-    if (!size) return {};
-    std::wstring value(size, L'\0');
-    const DWORD written = GetEnvironmentVariableW(name, value.data(), size);
-    value.resize(written < size ? written : 0);
-    return narrow(value);
-}
-
-uint32_t env_number(const wchar_t* name, uint32_t fallback, uint32_t low, uint32_t high) {
-    const std::string value = env_text(name);
-    if (value.empty()) return fallback;
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
-    if (*end || parsed < low || parsed > high)
-        throw EmbedFailure(narrow(name) + " must be a number from " + std::to_string(low) + " to " + std::to_string(high));
-    return static_cast<uint32_t>(parsed);
-}
-
-// The GGUF: SHGREP_EMBED_MODEL, else embedding.gguf beside shgrep.exe.
-fs::path model_file(const fs::path& folder) {
-    const std::string configured = env_text(L"SHGREP_EMBED_MODEL");
-    return configured.empty() ? folder / L"embedding.gguf" : fs::path(widen(configured));
-}
-
-// Prompt format of the model family (research 05: code-specific embedders such as Jina code embeddings 0.5B are
-// trained with their own instruction prefixes). SHGREP_EMBED_PROMPTS: gemma (default; EmbeddingGemma's task and
-// title template), jina-code, or none. SHGREP_EMBED_QUERY_PREFIX and SHGREP_EMBED_DOC_PREFIX override either part.
-// The format is part of the model identity, so vectors saved under another format are not reused.
-struct Prompts {
-    std::string query, document;
-    bool titled = false;  // gemma: "title: <name> | text: <code>"
+struct LoomConfig {
+    // Without SHGREP_LOOM_PORT each shgrep runs its own Loom: on `port` when it is free, else on a free random port.
+    // With it (pinned) shgrep uses the server on that port, starting one there only when none answers.
+    uint32_t port = 8080;
+    bool pinned = false;
+    std::string model = "embeddinggemma-2";
+    std::string revision;
+    std::wstring executable = LR"(D:\models\loom\.venv\Scripts\loom-serve.exe)";
+    std::wstring package = LR"(D:\models\loom\unsloth-embeddinggemma-2-loom-fp8-batch\model.json)";
+    std::string query_prefix = "task: code retrieval | query: ";
+    std::string doc_prefix;
+    bool titled = true;
 };
-const Prompts& prompts() {
-    static const Prompts chosen = [] {
-        const std::string family = env_text(L"SHGREP_EMBED_PROMPTS");
-        Prompts p{"task: code retrieval | query: ", "", true};
-        if (family == "jina-code")
-            p = {"Find the most relevant code snippet given the following query:\n", "Candidate code snippet:\n", false};
-        else if (family == "none") p = {"", "", false};
-        else if (!family.empty() && family != "gemma")
+
+const LoomConfig& config() {
+    static const LoomConfig settings = [] {
+        LoomConfig c;
+        if (const auto text = setting(L"SHGREP_LOOM_PORT"); !text.empty()) {
+            const auto result = std::from_chars(text.data(), text.data() + text.size(), c.port);
+            if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || c.port == 0 || c.port > 65535)
+                throw EmbedFailure("SHGREP_LOOM_PORT must be 1-65535");
+            c.pinned = true;
+        }
+        if (auto model = setting(L"SHGREP_LOOM_MODEL"); !model.empty()) c.model = std::move(model);
+        c.revision = setting(L"SHGREP_LOOM_MODEL_REVISION");
+        if (const auto exe = setting(L"SHGREP_LOOM_EXE"); !exe.empty()) c.executable = unicode::wide(exe);
+        if (const auto card = setting(L"SHGREP_LOOM_PACKAGE"); !card.empty()) c.package = unicode::wide(card);
+        const auto family = setting(L"SHGREP_EMBED_PROMPTS");
+        if (family == "jina-code") {
+            c.query_prefix = "Find the most relevant code snippet given the following query:\n";
+            c.doc_prefix = "Candidate code snippet:\n";
+            c.titled = false;
+        } else if (family == "none") {
+            c.query_prefix.clear();
+            c.titled = false;
+        } else if (!family.empty() && family != "gemma") {
             throw EmbedFailure("SHGREP_EMBED_PROMPTS must be gemma, jina-code or none");
-        if (const std::string query = env_text(L"SHGREP_EMBED_QUERY_PREFIX"); !query.empty()) p.query = query;
-        if (const std::string document = env_text(L"SHGREP_EMBED_DOC_PREFIX"); !document.empty()) {
-            p.document = document;
-            p.titled = false;
         }
-        return p;
+        if (auto prefix = setting(L"SHGREP_EMBED_QUERY_PREFIX"); !prefix.empty()) c.query_prefix = std::move(prefix);
+        if (auto prefix = setting(L"SHGREP_EMBED_DOC_PREFIX"); !prefix.empty()) {
+            c.doc_prefix = std::move(prefix);
+            c.titled = false;
+        }
+        return c;
     }();
-    return chosen;
-}
-std::string query_text(std::string_view question) { return prompts().query + std::string(question); }
-std::string document_text(const EmbedDocument& document) {
-    const Prompts& p = prompts();
-    if (p.titled) return "title: " + std::string(document.title) + " | text: " + std::string(document.text);
-    return p.document + std::string(document.title) + "\n" + std::string(document.text);
+    return settings;
 }
 
-// The llama.cpp C API, resolved from the DLLs at runtime so the rest of shgrep starts without them. Types come from
-// the llama.h shgrep was built with; a DLL from another version that lacks a function fails the load by name.
-struct Api {
-    decltype(&::llama_backend_init) backend_init = nullptr;
-    decltype(&::llama_log_set) log_set = nullptr;
-    decltype(&::llama_model_default_params) model_default_params = nullptr;
-    decltype(&::llama_context_default_params) context_default_params = nullptr;
-    decltype(&::llama_model_load_from_file) model_load_from_file = nullptr;
-    decltype(&::llama_init_from_model) init_from_model = nullptr;
-    decltype(&::llama_model_get_vocab) model_get_vocab = nullptr;
-    decltype(&::llama_model_n_embd) model_n_embd = nullptr;
-    decltype(&::llama_model_n_embd_out) model_n_embd_out = nullptr;
-    decltype(&::llama_model_desc) model_desc = nullptr;
-    decltype(&::llama_tokenize) tokenize = nullptr;
-    decltype(&::llama_batch_init) batch_init = nullptr;
-    decltype(&::llama_batch_free) batch_free = nullptr;
-    decltype(&::llama_decode) decode = nullptr;
-    decltype(&::llama_get_embeddings_seq) get_embeddings_seq = nullptr;
-    decltype(&::llama_get_memory) get_memory = nullptr;
-    decltype(&::llama_memory_clear) memory_clear = nullptr;
-    decltype(&::llama_pooling_type) pooling_type = nullptr;
-    decltype(&::llama_max_parallel_sequences) max_parallel_sequences = nullptr;
-    decltype(&::ggml_backend_load) backend_load = nullptr;
-    decltype(&::ggml_backend_dev_count) dev_count = nullptr;
-    decltype(&::ggml_backend_dev_get) dev_get = nullptr;
-    decltype(&::ggml_backend_dev_type) dev_type = nullptr;
-    decltype(&::ggml_backend_dev_name) dev_name = nullptr;
-    decltype(&::ggml_backend_dev_description) dev_description = nullptr;
-    decltype(&::ggml_backend_dev_memory) dev_memory = nullptr;
-};
-
-enum class State { idle, loading, ready, failed };
-
-// One process-wide engine. Loading runs once on its own thread; embedding calls are serialized on one context.
-struct Engine {
-    std::mutex mutex;  // guards state, step, failure, ready_text and log_lines
-    std::condition_variable changed;
-    State state = State::idle;
-    std::string step, failure, ready_text, identity;
-    std::deque<std::string> log_lines;  // last warnings and errors from llama.cpp, for failure messages
-    std::mutex run;  // one embedding run at a time on the context
-    // Written only by the loader before the state becomes ready; read-only afterwards.
-    Api api;
-    llama_model* model = nullptr;
-    llama_context* context = nullptr;
-    const llama_vocab* vocab = nullptr;
+struct EmbedState {
+    std::mutex mutex;
     size_t dimensions = 0;
-    uint32_t batch_tokens = 8192, sequences = 32, max_tokens = 1024;
-    // Set once the DLLs, backends and GPU are loaded; a retry after the model file appears reuses them.
-    bool runtime_loaded = false;
-    ggml_backend_dev_t gpu = nullptr;
-    std::string device_text;
-    bool model_missing = false;  // guarded by mutex: the last failure was a missing GGUF
+    std::string identity, ready, error;
 };
-Engine& engine() {
-    // SAFETY (F5): never destroyed. The loader thread cannot be interrupted inside llama.cpp and may still run while
-    // static destructors run at exit; it touches only this engine and the loaded DLLs.
-    static Engine& instance = *new Engine;
-    return instance;
+
+EmbedState& state() {
+    static EmbedState current;
+    return current;
 }
 
-void on_log(ggml_log_level level, const char* text, void*) {
-    if (!text || (level != GGML_LOG_LEVEL_ERROR && level != GGML_LOG_LEVEL_WARN)) return;
-    std::string line(text);
-    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-    if (line.empty()) return;
-    auto& e = engine();
-    std::lock_guard lock(e.mutex);
-    e.log_lines.push_back(std::move(line));
-    while (e.log_lines.size() > 8) e.log_lines.pop_front();
-}
+using Cancelled = std::shared_ptr<std::atomic_bool>;
 
-// The last llama.cpp warnings and errors, for a failure message ("" when there are none).
-std::string recent_log() {
-    auto& e = engine();
-    std::lock_guard lock(e.mutex);
-    std::string out;
-    for (const auto& line : e.log_lines) out += (out.empty() ? "" : " | ") + line;
-    return out.empty() ? out : " [llama.cpp: " + out + "]";
-}
-
-void set_step(const std::string& step) {
-    auto& e = engine();
-    {
-        std::lock_guard lock(e.mutex);
-        e.step = step;
-    }
-    e.changed.notify_all();
-}
-
-template<class F>
-void resolve(F& slot, const char* name, std::initializer_list<HMODULE> modules) {
-    for (HMODULE module : modules)
-        if (FARPROC address = module ? GetProcAddress(module, name) : nullptr) {
-            slot = reinterpret_cast<F>(reinterpret_cast<void*>(address));
-            return;
-        }
-    throw EmbedFailure(std::string("the llama.cpp DLLs beside shgrep.exe lack ") + name +
-                       "; they come from another llama.cpp version than the headers shgrep was built with. "
-                       "Fix: rebuild llama.cpp and shgrep from the same llama.cpp source tree");
-}
-
-HMODULE load_dll(const fs::path& folder, const wchar_t* name) {
-    const fs::path path = folder / name;
-    std::error_code error;
-    if (!fs::exists(path, error))
-        throw EmbedFailure(narrow(name) + " is missing at " + narrow(path.wstring()) +
-                           ". Fix: rebuild shgrep with SHGREP_EMBED=ON so the build copies the llama.cpp DLLs beside shgrep.exe");
-    const UINT old_mode = SetErrorMode(SEM_FAILCRITICALERRORS);
-    // Dependencies (ggml.dll, ggml-base.dll) resolve from the DLL's own folder.
-    HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    const DWORD code = module ? 0 : GetLastError();
-    SetErrorMode(old_mode);
-    if (!module)
-        throw EmbedFailure("cannot load " + narrow(path.wstring()) + " (" + win32_message(code) + ")" +
-                           (code == ERROR_MOD_NOT_FOUND ? ". A DLL it needs is missing beside it" : ""));
-    return module;
-}
-
-// Everything that can fail before the first vector: DLLs, GPU, model file, video memory, model and context.
-void load(Engine& e) {
-    const fs::path folder = exe_folder();
-    e.max_tokens = env_number(L"SHGREP_EMBED_MAX_TOKENS", 1024, 16, 8192);
-
-    Api& a = e.api;
-    // The DLLs, backends and GPU load once per process; a retry after a missing model skips them.
-    if (!e.runtime_loaded) {
-        set_step("loading llama.dll");
-        HMODULE llama = load_dll(folder, L"llama.dll");
-        HMODULE ggml = GetModuleHandleW(L"ggml.dll");
-        HMODULE ggml_base = GetModuleHandleW(L"ggml-base.dll");
-        resolve(a.backend_init, "llama_backend_init", {llama});
-        resolve(a.log_set, "llama_log_set", {llama});
-        resolve(a.model_default_params, "llama_model_default_params", {llama});
-        resolve(a.context_default_params, "llama_context_default_params", {llama});
-        resolve(a.model_load_from_file, "llama_model_load_from_file", {llama});
-        resolve(a.init_from_model, "llama_init_from_model", {llama});
-        resolve(a.model_get_vocab, "llama_model_get_vocab", {llama});
-        resolve(a.model_n_embd, "llama_model_n_embd", {llama});
-        resolve(a.model_n_embd_out, "llama_model_n_embd_out", {llama});
-        resolve(a.model_desc, "llama_model_desc", {llama});
-        resolve(a.tokenize, "llama_tokenize", {llama});
-        resolve(a.batch_init, "llama_batch_init", {llama});
-        resolve(a.batch_free, "llama_batch_free", {llama});
-        resolve(a.decode, "llama_decode", {llama});
-        resolve(a.get_embeddings_seq, "llama_get_embeddings_seq", {llama});
-        resolve(a.get_memory, "llama_get_memory", {llama});
-        resolve(a.memory_clear, "llama_memory_clear", {llama});
-        resolve(a.pooling_type, "llama_pooling_type", {llama});
-        resolve(a.max_parallel_sequences, "llama_max_parallel_sequences", {llama});
-        resolve(a.backend_load, "ggml_backend_load", {ggml, ggml_base});
-        resolve(a.dev_count, "ggml_backend_dev_count", {ggml, ggml_base});
-        resolve(a.dev_get, "ggml_backend_dev_get", {ggml, ggml_base});
-        resolve(a.dev_type, "ggml_backend_dev_type", {ggml_base, ggml});
-        resolve(a.dev_name, "ggml_backend_dev_name", {ggml_base, ggml});
-        resolve(a.dev_description, "ggml_backend_dev_description", {ggml_base, ggml});
-        resolve(a.dev_memory, "ggml_backend_dev_memory", {ggml_base, ggml});
-        a.log_set(on_log, nullptr);  // also sets ggml's logger, so nothing goes to stderr
-        a.backend_init();
-
-        // Backends load by exact path, not ggml_backend_load_all (silent about failures in release builds): the CPU
-        // backend for the input layer, the HIP backend for everything else.
-        for (const wchar_t* name : {L"ggml-cpu.dll", L"ggml-hip.dll"}) {
-            set_step("loading " + narrow(name));
-            const fs::path path = folder / name;
-            std::error_code error;
-            if (!fs::exists(path, error))
-                throw EmbedFailure(narrow(name) + " is missing at " + narrow(path.wstring()) +
-                                   ". Fix: build llama.cpp with GGML_BACKEND_DL=ON (and GGML_HIP=ON for ggml-hip.dll), then "
-                                   "rebuild shgrep with SHGREP_EMBED=ON");
-            if (!a.backend_load(narrow(path.wstring()).c_str()))
-                throw EmbedFailure("cannot load the backend " + narrow(path.wstring()) + recent_log() +
-                                   (std::wstring_view(name) == L"ggml-hip.dll"
-                                        ? ". Fix: install the AMD HIP runtime (amdhip64_*.dll), or put its DLLs beside shgrep.exe"
-                                        : ""));
-        }
-
-        set_step("finding the GPU");
-        ggml_backend_dev_t gpu = nullptr;
-        for (size_t i = 0; i < a.dev_count() && !gpu; ++i) {
-            ggml_backend_dev_t device = a.dev_get(i);
-            if (device && a.dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) gpu = device;
-        }
-        if (!gpu)
-            throw EmbedFailure("HIP device not found: ggml-hip.dll loaded but reports no AMD GPU" + recent_log() +
-                               ". Fix: check the AMD driver, and that HIP_VISIBLE_DEVICES does not hide the GPU");
-        const std::string device_text = std::string(a.dev_name(gpu)) + " (" + a.dev_description(gpu) + ")";
-        e.gpu = gpu;
-        e.device_text = device_text;
-        e.runtime_loaded = true;
-    }
-    ggml_backend_dev_t gpu = e.gpu;
-    const std::string& device_text = e.device_text;
-
-    const fs::path model_path = model_file(folder);
-    std::error_code error;
-    const auto model_bytes = static_cast<uint64_t>(fs::file_size(model_path, error));
-    if (error) {
-        {
-            std::lock_guard lock(e.mutex);
-            e.model_missing = true;
-        }
-        throw EmbedFailure("GGUF missing at " + narrow(model_path.wstring()) +
-                           ". Fix: put the EmbeddingGemma 2 Q8_0 GGUF there as embedding.gguf (or rebuild with "
-                           "SHGREP_EMBED_MODEL_FILE=<path> to copy it), or set SHGREP_EMBED_MODEL to its full path");
-    }
-    size_t free_memory = 0, total_memory = 0;
-    a.dev_memory(gpu, &free_memory, &total_memory);
-    // Weights plus about 30% and 256 MB for the compute buffers of an 8192-token batch.
-    const uint64_t needed = model_bytes + model_bytes * 3 / 10 + (256ull << 20);
-    if (free_memory && free_memory < needed)
-        throw EmbedFailure("out of video memory while loading the model on " + device_text + ": needed about " +
-                           std::to_string(needed >> 20) + " MB, free " + std::to_string(free_memory >> 20) + " MB of " +
-                           std::to_string(total_memory >> 20) + " MB. Fix: close programs that use the GPU, then restart shgrep");
-
-    // SAFETY (#87, F6): saved meaning vectors are keyed by the model's identity; description, size and dimensions alone
-    // let different weights of the same shape reuse vectors from another embedding space. The weights' SHA-256 is part
-    // of the identity, so any other model file invalidates the saved index.
-    set_step("fingerprinting " + narrow(model_path.filename().wstring()));
-    std::string weights_sha256;
+Json call_loom(const LoomConfig& c, uint32_t port, const wchar_t* path, const std::string* body,
+               EmbedClock::time_point deadline, const Cancelled& cancelled) {
+    int status = 0;
+    auto response = request_loopback_json(port, path, body, deadline, cancelled, status);
+    if (!response)
+        throw EmbedFailure("Loom at 127.0.0.1:" + std::to_string(port) + ": " + response.error().message);
+    if (status != 200)
+        throw EmbedFailure(std::string("Loom ") + (body ? "/v1/embeddings" : "/v1/status") +
+                           " returned HTTP " + std::to_string(status) + " for model " + c.model);
     try {
-        weights_sha256 = file_sha256(model_path);
-    } catch (const std::exception& failure) {
-        throw EmbedFailure(std::string("cannot fingerprint the model file: ") + failure.what());
+        return Json::parse(*response);
+    } catch (const std::exception&) {
+        throw EmbedFailure("Loom returned invalid JSON");
     }
-    set_step("loading " + narrow(model_path.filename().wstring()) + " on " + device_text);
-    static ggml_backend_dev_t devices[2];  // must outlive the model
-    devices[0] = gpu;
-    devices[1] = nullptr;
-    llama_model_params model_params = a.model_default_params();
-    model_params.devices = devices;
-    model_params.n_gpu_layers = -1;  // every layer on the GPU; no CPU fallback
-    e.model = a.model_load_from_file(narrow(model_path.wstring()).c_str(), model_params);
-    if (!e.model) throw EmbedFailure("model load error for " + narrow(model_path.wstring()) + recent_log());
-
-    set_step("creating the embedding context");
-    const auto parallel = static_cast<uint32_t>(std::max<size_t>(a.max_parallel_sequences(), 1));
-    e.sequences = std::min<uint32_t>(32, parallel);
-    llama_context_params context_params = a.context_default_params();
-    context_params.n_ctx = e.batch_tokens;
-    context_params.n_batch = e.batch_tokens;
-    context_params.n_ubatch = e.batch_tokens;  // non-causal models need a whole batch in one ubatch
-    context_params.n_seq_max = e.sequences;
-    context_params.kv_unified = true;
-    context_params.embeddings = true;
-    context_params.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;  // the model's own pooling
-    context_params.n_threads = context_params.n_threads_batch = 4;
-    e.context = a.init_from_model(e.model, context_params);
-    if (!e.context) throw EmbedFailure("cannot create the embedding context on " + device_text + recent_log());
-    const enum llama_pooling_type pooling = a.pooling_type(e.context);
-    if (pooling == LLAMA_POOLING_TYPE_NONE || pooling == LLAMA_POOLING_TYPE_RANK)
-        throw EmbedFailure(narrow(model_path.wstring()) + " is not a sentence-embedding model (pooling none or rank). "
-                           "Fix: use the EmbeddingGemma 2 GGUF converted with --sentence-transformers-dense-modules");
-    e.vocab = a.model_get_vocab(e.model);
-    const int32_t out = a.model_n_embd_out(e.model);
-    e.dimensions = static_cast<size_t>(out > 0 ? out : a.model_n_embd(e.model));
-    char description[256] = {};
-    a.model_desc(e.model, description, sizeof(description));
-    std::lock_guard lock(e.mutex);
-    e.ready_text = device_text + ", " + description + ", " + std::to_string(e.dimensions) + " dimensions";
-    e.identity = std::string(description) + "|" + std::to_string(model_bytes) + "|" + std::to_string(e.dimensions) +
-                 "|sha256=" + weights_sha256 + "|prompts=" + prompts().query + "|" + prompts().document +
-                 (prompts().titled ? "|titled" : "");
 }
 
-std::vector<int32_t> tokens_of(Engine& e, const std::string& text) {
-    const auto length = static_cast<int32_t>(std::min<size_t>(text.size(), INT32_MAX));
-    std::vector<int32_t> tokens(std::min<size_t>(text.size() + 16, 65536));
-    int32_t count = e.api.tokenize(e.vocab, text.data(), length, tokens.data(), static_cast<int32_t>(tokens.size()), true, false);
-    if (count < 0) {
-        tokens.resize(static_cast<size_t>(-static_cast<int64_t>(count)));
-        count = e.api.tokenize(e.vocab, text.data(), length, tokens.data(), static_cast<int32_t>(tokens.size()), true, false);
-        if (count < 0) throw EmbedFailure("tokenizer failed on a chunk of " + std::to_string(text.size()) + " bytes");
-    }
-    tokens.resize(static_cast<size_t>(count));
-    if (tokens.size() > e.max_tokens) tokens.resize(e.max_tokens);
-    if (tokens.empty()) throw EmbedFailure("tokenizer returned no tokens for a chunk of " + std::to_string(text.size()) + " bytes");
-    return tokens;
+std::string text(const Json& value, const char* field) {
+    const Json* found = value.get(field);
+    return found && std::holds_alternative<std::string>(found->value) ? found->string() : std::string{};
 }
 
-// Embeds on a loaded engine without waiting for the ready state (the loader's warm-up runs before it is set).
-std::vector<std::vector<float>> embed_loaded(Engine& e, const std::vector<std::string>& texts,
-                                             EmbedClock::time_point deadline,
-                                             const std::shared_ptr<std::atomic_bool>& cancelled) {
-    std::lock_guard run(e.run);
-    std::vector<std::vector<int32_t>> tokens;
-    tokens.reserve(texts.size());
-    for (const auto& text : texts) tokens.push_back(tokens_of(e, text));
-    std::vector<std::vector<float>> vectors(texts.size());
-    llama_batch batch = e.api.batch_init(static_cast<int32_t>(e.batch_tokens), 0, 1);
-    struct BatchFree {
-        Engine& e;
-        llama_batch& batch;
-        ~BatchFree() { e.api.batch_free(batch); }
-    } free_batch{e, batch};
-    size_t next = 0;
-    while (next < texts.size()) {
-        if (cancelled && cancelled->load()) throw std::runtime_error("meaning search cancelled");
-        if (EmbedClock::now() >= deadline) throw std::runtime_error("meaning search timed out while embedding");
-        // One batch: whole documents only, at most `sequences` of them and `batch_tokens` tokens.
-        const size_t first = next;
-        batch.n_tokens = 0;
-        while (next < texts.size() && next - first < e.sequences &&
-               static_cast<size_t>(batch.n_tokens) + tokens[next].size() <= e.batch_tokens) {
-            const auto seq = static_cast<llama_seq_id>(next - first);
-            for (size_t i = 0; i < tokens[next].size(); ++i) {
-                const int32_t at = batch.n_tokens++;
-                batch.token[at] = tokens[next][i];
-                batch.pos[at] = static_cast<llama_pos>(i);
-                batch.n_seq_id[at] = 1;
-                batch.seq_id[at][0] = seq;
-                batch.logits[at] = 1;
+std::string require_gpu(const Json& status) {
+    const Json* server = status.get("server");
+    const Json* resources = server ? server->get("resources") : nullptr;
+    const Json* devices = resources ? resources->get("devices") : nullptr;
+    const auto* rows = devices ? std::get_if<Json::Array>(&devices->value) : nullptr;
+    if (!rows || rows->size() != 1 || text(rows->front(), "driver") != "amd" ||
+        text(rows->front(), "backend") != "libamdf")
+        throw EmbedFailure("Loom must report one native AMD GPU; start loom-serve with --device=amdgpu");
+    return text(rows->front(), "name");
+}
+
+using repl_ipc::Handle;
+
+// The Loom server this process started; closing its job ends only that server. start and reap run under the startup
+// mutex; port and ready are also read without it on the fast path.
+struct LoomProcess {
+    Handle process, job;
+    std::atomic<uint32_t> port{0};
+    std::atomic_bool ready{false};  // its model answered ready once: a later exit is restarted, not reported
+
+    void start(const LoomConfig& c, uint32_t listen) {
+        for (const auto* path : {&c.executable, &c.package}) {
+            std::error_code error;
+            if (!std::filesystem::path(*path).is_absolute() || !std::filesystem::is_regular_file(*path, error))
+                throw EmbedFailure("Loom needs an absolute executable and model card; file unavailable: " + unicode::utf8(*path));
+        }
+        std::wstring command = L"\"" + c.executable + L"\" --model=\"" + c.package + L"\" --device=amdgpu"
+            L" --listen=127.0.0.1:" + std::to_wstring(listen);
+        Handle new_job(CreateJobObjectW(nullptr, nullptr));
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!new_job.value || !SetInformationJobObject(new_job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            throw EmbedFailure("cannot create the Loom process job (Windows error " + std::to_string(GetLastError()) + ")");
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION launched{};
+        if (!CreateProcessW(c.executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                            CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
+                            std::filesystem::path(c.executable).parent_path().c_str(), &startup, &launched))
+            throw EmbedFailure("cannot start loom-serve (Windows error " + std::to_string(GetLastError()) + ")");
+        Handle new_process(launched.hProcess), thread(launched.hThread);
+        if (!AssignProcessToJobObject(new_job.value, new_process.value) || ResumeThread(thread.value) == DWORD(-1)) {
+            const auto code = GetLastError();
+            TerminateProcess(new_process.value, 1);
+            throw EmbedFailure("cannot run loom-serve in its job (Windows error " + std::to_string(code) + ")");
+        }
+        process = std::move(new_process);
+        job = std::move(new_job);
+        ready.store(false);
+        port.store(listen);
+    }
+
+    // The exit code once the started server has exited, with its handles closed; nothing while it runs or when none
+    // was started.
+    std::optional<DWORD> reap() {
+        if (!process.value || WaitForSingleObject(process.value, 0) != WAIT_OBJECT_0) return std::nullopt;
+        DWORD code = 0;
+        GetExitCodeProcess(process.value, &code);
+        job.reset();
+        process.reset();
+        port.store(0);
+        return code;
+    }
+};
+
+// Binds 127.0.0.1:port exclusively and returns the bound port (port 0: a free one the system picks), or 0 when the
+// port is taken. An exclusive bind fails while any socket holds the address, also one bound with SO_REUSEADDR:
+// loom-serve binds that way, and a second loom-serve on a taken port starts and shares it (seen: two on 8080).
+uint32_t bind_loopback(uint32_t port) {
+    static const int started = [] {
+        WSADATA data;
+        return WSAStartup(MAKEWORD(2, 2), &data);
+    }();
+    if (started != 0) throw EmbedFailure("cannot start Winsock to choose a Loom port (error " + std::to_string(started) + ")");
+    const SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (probe == INVALID_SOCKET)
+        throw EmbedFailure("cannot open a socket to choose a Loom port (Winsock error " + std::to_string(WSAGetLastError()) + ")");
+    struct CloseSocket {
+        SOCKET socket;
+        ~CloseSocket() { closesocket(socket); }
+    } close{probe};
+    const BOOL exclusive = TRUE;
+    if (setsockopt(probe, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0)
+        throw EmbedFailure("cannot probe a Loom port (Winsock error " + std::to_string(WSAGetLastError()) + ")");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(static_cast<u_short>(port));
+    if (bind(probe, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+        const int error = WSAGetLastError();
+        if (port != 0 && (error == WSAEADDRINUSE || error == WSAEACCES)) return 0;
+        throw EmbedFailure("cannot bind a loopback port for Loom (Winsock error " + std::to_string(error) + ")");
+    }
+    int size = sizeof(address);
+    if (getsockname(probe, reinterpret_cast<sockaddr*>(&address), &size) != 0)
+        throw EmbedFailure("cannot read the chosen Loom port (Winsock error " + std::to_string(WSAGetLastError()) + ")");
+    return ntohs(address.sin_port);
+}
+
+std::optional<Json> loom_status(uint32_t port, EmbedClock::time_point deadline, const Cancelled& cancelled) {
+    int status = 0;
+    const auto response = request_loopback_json(port, L"/v1/status", nullptr,
+        std::min(deadline, EmbedClock::now() + std::chrono::milliseconds(750)), cancelled, status);
+    if (!response) {
+        if (response.error().unreachable) return std::nullopt;
+        throw EmbedFailure("Loom status request failed: " + response.error().message);
+    }
+    if (status != 200)
+        throw EmbedFailure("Loom /v1/status returned HTTP " + std::to_string(status) + " on port " + std::to_string(port));
+    try { return Json::parse(*response); }
+    catch (const std::exception&) { throw EmbedFailure("Loom returned invalid status JSON"); }
+}
+
+std::optional<std::string> ready_model(const LoomConfig& c, uint32_t port, const Json& status) {
+    auto device = require_gpu(status);
+    const Json* data = status.get("data");
+    if (data && std::holds_alternative<Json::Array>(data->value)) {
+        for (const auto& model : data->array()) {
+            if (text(model, "id") != c.model) continue;
+            const Json* loom = model.get("loom");
+            const auto registration = loom ? text(*loom, "registration") : std::string{};
+            if (registration == "ready") return device;
+            if (registration == "failed") {
+                const Json* error = loom->get("error");
+                throw EmbedFailure("Loom failed to load " + c.model + (error ? ": " + text(*error, "message") : ""));
             }
-            ++next;
+            return std::nullopt;
         }
-        if (next == first) throw EmbedFailure("a chunk is longer than the embedding batch");  // max_tokens <= batch_tokens
-        if (llama_memory_t memory = e.api.get_memory(e.context)) e.api.memory_clear(memory, true);
-        const int32_t status = e.api.decode(e.context, batch);
-        if (status != 0)
-            throw EmbedFailure("the GPU embedding run failed (llama_decode returned " + std::to_string(status) + ")" +
-                               recent_log() + ". Fix: restart shgrep; if it repeats, check the GPU driver");
-        for (size_t index = first; index < next; ++index) {
-            const float* values = e.api.get_embeddings_seq(e.context, static_cast<llama_seq_id>(index - first));
-            if (!values) throw EmbedFailure("the model returned no sentence embedding" + recent_log());
-            double norm = 0;
-            for (size_t d = 0; d < e.dimensions; ++d) norm += static_cast<double>(values[d]) * values[d];
-            const float scale = norm > 0 ? static_cast<float>(1.0 / std::sqrt(norm)) : 0.0f;
-            vectors[index].resize(e.dimensions);
-            for (size_t d = 0; d < e.dimensions; ++d) vectors[index][d] = values[d] * scale;
+    }
+    throw EmbedFailure("Loom on port " + std::to_string(port) + " does not serve " + c.model);
+}
+
+void check_startup(EmbedClock::time_point deadline, const Cancelled& cancelled) {
+    if (cancelled && cancelled->load()) throw EmbedFailure("Loom startup wait cancelled");
+    if (EmbedClock::now() >= deadline) throw EmbedFailure("timed out waiting for the Loom model");
+}
+
+struct LoomReady {
+    std::string device;
+    uint32_t port;
+};
+
+// CONTRACT: unpinned (no SHGREP_LOOM_PORT), every shgrep process uses only the Loom server it started: on the default
+//   port when that is free, else on a free random port. A server another process started is never shared, because
+//   its owner's exit kills it (KILL_ON_JOB_CLOSE). Pinned, the server on that port is used whoever started it.
+LoomReady ensure_loom(const LoomConfig& c, EmbedClock::time_point deadline, const Cancelled& cancelled) {
+    deadline = std::min(deadline, EmbedClock::now() + std::chrono::minutes(2));
+    static LoomProcess owned;
+    const auto ready_on = [&](uint32_t port, const Json& status) -> std::optional<LoomReady> {
+        auto device = ready_model(c, port, status);
+        if (!device) return std::nullopt;
+        if (port == owned.port.load()) owned.ready.store(true);
+        return LoomReady{std::move(*device), port};
+    };
+    if (const uint32_t port = c.pinned ? c.port : owned.port.load())
+        if (const auto status = loom_status(port, deadline, cancelled))
+            if (auto ready = ready_on(port, *status)) return std::move(*ready);
+
+    // One startup at a time across shgrep processes and this process's threads (a named mutex has one owning thread),
+    // so two instances never choose the same free port. Released once the port has a live server, so another startup
+    // does not wait for this model to load.
+    Handle startup(CreateMutexW(nullptr, FALSE, L"Local\\shgrep-loom-startup"));
+    if (!startup.value) throw EmbedFailure("cannot coordinate Loom startup");
+    struct StartupLock {
+        HANDLE mutex;
+        bool held = false;
+        ~StartupLock() { release(); }
+        void release() {
+            if (held) ReleaseMutex(mutex);
+            held = false;
         }
+    } lock{startup.value};
+    const auto acquire = [&] {
+        while (!lock.held) {
+            check_startup(deadline, cancelled);
+            const DWORD wait = WaitForSingleObject(startup.value, 50);
+            if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) lock.held = true;
+            else if (wait != WAIT_TIMEOUT) throw EmbedFailure("cannot wait for Loom startup");
+        }
+    };
+    acquire();
+    bool server_seen = false;
+    for (;;) {
+        check_startup(deadline, cancelled);
+        const uint32_t port = c.pinned ? c.port : owned.port.load();
+        std::optional<Json> status;
+        if (port) status = loom_status(port, deadline, cancelled);
+        if (status) {
+            server_seen = true;
+            lock.release();
+            if (auto ready = ready_on(port, *status)) return std::move(*ready);
+        } else {
+            acquire();
+            const bool was_ready = owned.ready.load();
+            if (const auto code = owned.reap(); code && !was_ready)
+                throw EmbedFailure("loom-serve exited with code " + std::to_string(*code) + " before its model became ready");
+            // A pinned port another process served stays theirs: wait for it rather than start a second server there.
+            if (!owned.process.value && !(c.pinned && server_seen)) {
+                uint32_t listen = c.pinned ? c.port : bind_loopback(c.port);
+                if (!listen) listen = bind_loopback(0);
+                owned.start(c, listen);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+std::vector<std::vector<float>> decode_vectors(const Json& response, size_t count) {
+    const Json* data = response.get("data");
+    const auto* rows = data ? std::get_if<Json::Array>(&data->value) : nullptr;
+    if (!rows || rows->size() != count) throw EmbedFailure("Loom returned the wrong number of embeddings");
+    std::vector<std::vector<float>> vectors(count);
+    size_t width = 0;
+    for (const auto& row : *rows) {
+        const Json* index = row.get("index");
+        const Json* embedding = row.get("embedding");
+        const auto* at = index ? std::get_if<int64_t>(&index->value) : nullptr;
+        const auto* values = embedding ? std::get_if<Json::Array>(&embedding->value) : nullptr;
+        if (!at || *at < 0 || static_cast<size_t>(*at) >= count || !vectors[static_cast<size_t>(*at)].empty())
+            throw EmbedFailure("Loom returned an invalid or duplicate embedding index");
+        if (!values || values->empty() || values->size() > 4096 || (width && values->size() != width))
+            throw EmbedFailure("Loom returned invalid embedding dimensions");
+        width = values->size();
+        auto& vector = vectors[static_cast<size_t>(*at)];
+        vector.reserve(width);
+        double norm = 0;
+        for (const auto& value : *values) {
+            double component;
+            if (const auto* real = std::get_if<double>(&value.value)) component = *real;
+            else if (const auto* whole = std::get_if<int64_t>(&value.value)) component = static_cast<double>(*whole);
+            else throw EmbedFailure("Loom returned a nonnumeric embedding component");
+            if (!std::isfinite(component) || std::abs(component) > std::numeric_limits<float>::max())
+                throw EmbedFailure("Loom returned an invalid embedding component");
+            const auto as_float = static_cast<float>(component);
+            vector.push_back(as_float);
+            norm += static_cast<double>(as_float) * as_float;
+        }
+        if (norm == 0) throw EmbedFailure("Loom returned a zero embedding");
+        const double length = std::sqrt(norm);
+        for (auto& component : vector) component = static_cast<float>(component / length);
     }
     return vectors;
 }
 
-// Waits until loading finished; returns the ready engine or throws.
-Engine& ready_engine(EmbedClock::time_point deadline, const std::shared_ptr<std::atomic_bool>& cancelled) {
-    start_embedder();
-    auto& e = engine();
-    std::unique_lock lock(e.mutex);
-    for (;;) {
-        if (e.state == State::ready) return e;
-        if (e.state == State::failed) {
-            // The model file was missing and is there now: load it without restarting shgrep.
-            std::error_code error;
-            if (e.model_missing && e.runtime_loaded && fs::exists(model_file(exe_folder()), error)) {
-                e.model_missing = false;
-                e.state = State::idle;
-                lock.unlock();
-                start_embedder();
-                lock.lock();
-                continue;
+std::vector<std::vector<float>> embed(const std::vector<std::string>& texts, EmbedClock::time_point deadline,
+                                      const Cancelled& cancelled) {
+    if (texts.empty()) return {};
+    auto& current = state();
+    try {
+        const auto& c = config();
+        const LoomReady loom = ensure_loom(c, deadline, cancelled);
+        std::vector<std::vector<float>> vectors;
+        vectors.reserve(texts.size());
+        for (size_t next = 0; next < texts.size();) {
+            // The deployed encoder caps total tokens. Bound UTF-8 bytes conservatively before server tokenization.
+            constexpr size_t max_bytes = 6000;
+            constexpr size_t max_rows = 16;
+            Json::Array input;
+            size_t bytes = 0;
+            while (next < texts.size() && input.size() < max_rows) {
+                const auto& item = texts[next];
+                if (item.size() > max_bytes - 2)
+                    throw EmbedFailure("a Loom embedding input exceeds 5998 UTF-8 bytes");
+                if (bytes + item.size() + 2 > max_bytes) break;
+                bytes += item.size() + 2;
+                input.emplace_back(item);
+                ++next;
             }
-            throw EmbedFailure(e.failure);
+            const auto count = input.size();
+            const auto body = Json(Json::Object{{"model", c.model}, {"input", std::move(input)}}).dump();
+            auto rows = decode_vectors(call_loom(c, loom.port, L"/v1/embeddings", &body, deadline, cancelled), count);
+            if (!vectors.empty() && vectors.front().size() != rows.front().size())
+                throw EmbedFailure("Loom changed embedding dimensions between batches");
+            for (auto& row : rows) vectors.push_back(std::move(row));
         }
-        if (cancelled && cancelled->load()) throw std::runtime_error("meaning search cancelled while the model was loading");
-        if (EmbedClock::now() >= deadline)
-            throw std::runtime_error("meaning search timed out while the model is loading (" + e.step + "); retry shortly");
-        e.changed.wait_for(lock, std::chrono::milliseconds(50));
+        const size_t width = vectors.front().size();
+        std::lock_guard lock(current.mutex);
+        if (current.dimensions && current.dimensions != width)
+            throw EmbedFailure("Loom changed embedding dimensions; restart shgrep with the intended model");
+        current.dimensions = width;
+        current.error.clear();
+        current.ready = "Loom " + loom.device + " on port " + std::to_string(loom.port) + ", " + c.model + ", " + std::to_string(width) + " dimensions";
+        if (!c.revision.empty())
+            current.identity = Json(Json::Array{"loom", c.model, c.revision, static_cast<int64_t>(width),
+                                                c.query_prefix, c.doc_prefix, c.titled}).dump();
+        return vectors;
+    } catch (const EmbedFailure& error) {
+        std::lock_guard lock(current.mutex);
+        current.error = error.what();
+        throw;
     }
 }
-}
+} // namespace
 
 bool embed_built() { return true; }
 
-void start_embedder() {
-    auto& e = engine();
-    {
-        std::lock_guard lock(e.mutex);
-        if (e.state != State::idle) return;
-        e.state = State::loading;
-        e.step = "starting";
-    }
-    // Detached: a model load cannot be interrupted, and process exit releases the GPU.
-    std::thread([] {
-        auto& e = engine();
-        std::string failure;
-        try {
-            load(e);
-            set_step("first test embedding on the GPU");
-            (void)embed_loaded(e, {query_text("ready")}, EmbedClock::now() + std::chrono::minutes(5), {});
-        } catch (const std::exception& error) {
-            failure = error.what();
-        } catch (...) {
-            failure = "unknown error while loading the embedding model";
-        }
+// Every tool call passes this gate: Loom down, misconfigured or without its model ready stops the call with the reason.
+std::string require_loom(EmbedClock::time_point deadline, const std::shared_ptr<std::atomic_bool>& cancelled) {
+    auto& current = state();
+    try {
+        std::string device = ensure_loom(config(), deadline, cancelled).device;
         {
-            std::lock_guard lock(e.mutex);
-            if (failure.empty()) {
-                e.state = State::ready;
-            } else {
-                e.state = State::failed;
-                e.failure = failure;
-            }
+            std::lock_guard lock(current.mutex);
+            current.error.clear();  // Loom answered with its model ready.
         }
-        e.changed.notify_all();
-    }).detach();
-}
-
-void embed_finish_loading(std::chrono::milliseconds timeout) {
-    auto& e = engine();
-    std::unique_lock lock(e.mutex);
-    e.changed.wait_for(lock, timeout, [&] { return e.state != State::loading; });
-}
-
-std::string embedder_state() {
-    auto& e = engine();
-    std::lock_guard lock(e.mutex);
-    switch (e.state) {
-    case State::idle: return "not started";
-    case State::loading: return "loading: " + e.step;
-    case State::ready: return "ready: " + e.ready_text;
-    case State::failed: return "failed: " + e.failure;
+        return device;
+    } catch (const EmbedFailure& error) {
+        if (cancelled && cancelled->load()) throw;
+        const std::string reason = error.what();
+        {
+            std::lock_guard lock(current.mutex);
+            current.error = reason;
+        }
+        throw EmbedFailure("shgrep stopped: Loom is not working. Reason: " + reason +
+                           "\nFix: shgrep starts its own loom-serve (SHGREP_LOOM_EXE, SHGREP_LOOM_PACKAGE); fix the "
+                           "reason and retry, or set SHGREP_LOOM_PORT to use a server you started. shgrep does not "
+                           "fall back to keyword-only results.");
     }
-    return "unknown";
 }
 
 bool embedder_ready() {
-    auto& e = engine();
-    std::lock_guard lock(e.mutex);
-    return e.state == State::ready;
+    auto& current = state();
+    std::lock_guard lock(current.mutex);
+    return current.dimensions != 0 && current.error.empty();
+}
+
+std::string embedder_state() {
+    auto& current = state();
+    std::lock_guard lock(current.mutex);
+    if (!current.error.empty()) return "failed: " + current.error;
+    return current.ready.empty() ? "waiting for Loom" : "ready: " + current.ready;
 }
 
 size_t embed_dimensions() {
-    auto& e = engine();
-    std::lock_guard lock(e.mutex);
-    return e.state == State::ready ? e.dimensions : 0;
+    auto& current = state();
+    std::lock_guard lock(current.mutex);
+    return current.dimensions;
 }
 
 std::string embed_model_identity() {
-    auto& e = engine();
-    std::lock_guard lock(e.mutex);
-    return e.state == State::ready ? e.identity : std::string();
+    auto& current = state();
+    std::lock_guard lock(current.mutex);
+    return current.identity;
 }
 
-std::vector<float> embed_query(std::string_view question, EmbedClock::time_point deadline,
-                               const std::shared_ptr<std::atomic_bool>& cancelled) {
-    Engine& e = ready_engine(deadline, cancelled);
-    auto vectors = embed_loaded(e, {query_text(question)}, deadline, cancelled);
-    return std::move(vectors.front());
+std::vector<float> embed_query(std::string_view question, EmbedClock::time_point deadline, const Cancelled& cancelled) {
+    auto rows = embed({config().query_prefix + std::string(question)}, deadline, cancelled);
+    return std::move(rows.front());
+}
+
+static void append_documents(std::vector<std::string>& texts, const std::vector<EmbedDocument>& documents) {
+    const auto& c = config();
+    texts.reserve(texts.size() + documents.size());
+    for (const auto& document : documents) {
+        if (c.titled)
+            texts.push_back("title: " + std::string(document.title) + " | text: " + std::string(document.text));
+        else
+            texts.push_back(c.doc_prefix + std::string(document.title) + "\n" + std::string(document.text));
+    }
 }
 
 std::vector<std::vector<float>> embed_documents(const std::vector<EmbedDocument>& documents,
-                                                EmbedClock::time_point deadline,
-                                                const std::shared_ptr<std::atomic_bool>& cancelled) {
-    if (documents.empty()) return {};
-    Engine& e = ready_engine(deadline, cancelled);
+                                                EmbedClock::time_point deadline, const Cancelled& cancelled) {
     std::vector<std::string> texts;
-    texts.reserve(documents.size());
-    for (const auto& document : documents)
-        texts.push_back(document_text(document));
-    return embed_loaded(e, texts, deadline, cancelled);
+    append_documents(texts, documents);
+    return embed(texts, deadline, cancelled);
+}
+
+std::vector<double> embed_rerank(std::string_view question, const std::vector<EmbedDocument>& documents,
+                                EmbedClock::time_point deadline, const Cancelled& cancelled) {
+    std::vector<std::string> texts{config().query_prefix + std::string(question)};
+    append_documents(texts, documents);
+    auto vectors = embed(texts, deadline, cancelled);
+    const auto& query = vectors.front();
+    std::vector<double> scores;
+    scores.reserve(documents.size());
+    for (size_t i = 1; i < vectors.size(); ++i) {
+        double score = 0;
+        for (size_t d = 0; d < query.size(); ++d) score += static_cast<double>(query[d]) * vectors[i][d];
+        scores.push_back(std::clamp(score, -1.0, 1.0));
+    }
+    return scores;
 }
 #endif
 }

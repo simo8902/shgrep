@@ -13,6 +13,7 @@ struct Options {
     std::filesystem::path orc_runtime;  // orc_rt-x86_64.lib
     std::filesystem::path vc_runtime;   // one directory with vcruntime.lib, msvcrt.lib, msvcprt.lib and ucrt.lib
     std::filesystem::path oldnames;     // the toolset's oldnames.lib: POSIX names (strdup) for CRT names (_strdup)
+    std::filesystem::path zlib_dll;     // optional zlib1.dll whose C exports cells may call
     const void* bridge = nullptr;       // shgrep_cpp_bridge; also locates the compiler backend module
     // Cling's runtime prelude registers atexit-style functions through __cxa_atexit(f, arg, __dso_handle), where its
     // __dso_handle macro is the Interpreter. The worker forwards them to Interpreter::AddAtExitFunc.
@@ -42,5 +43,10 @@ std::optional<CellFailure> take_cell_failure();
 // session error reporter and returns only "Failed to materialize symbols" with every dependent symbol. This puts
 // the root causes collected since the last call first and shortens the dependent list.
 std::string with_jit_errors(std::string error);
+
+// Names the JIT symbol that contains address, as "<demangled name>+0x<offset> in <object>", for worker crash
+// reports: JIT code lies in no module, and its frames cannot be walked from the exception filter. Empty when the
+// address is in no linked symbol, or when the table is busy (the crash happened during a link).
+std::string describe_jit_address(const void* address);
 
 } // namespace shgrep::coff_jit

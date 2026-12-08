@@ -202,65 +202,6 @@ struct Budget {
     }
 };
 
-// Windows compilation databases use CRT quoting: backslashes are special only before a double quote.
-J::Array command_arguments(std::string_view command) {
-#if defined(__linux__)
-    // Compilation databases contain quoted argv, never shell expansion.
-    J::Array result;
-    std::string argument;
-    char quote = 0;
-    bool started = false;
-    for (size_t at = 0; at < command.size(); ++at) {
-        const char c = command[at];
-        if (!quote && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) {
-            if (started) { result.emplace_back(std::move(argument)); argument.clear(); started = false; }
-            continue;
-        }
-        if (c == '\\' && quote != '\'') {
-            if (++at == command.size()) throw std::runtime_error("trailing escape in compile database command");
-            const char next = command[at];
-            if (!quote || next == '"' || next == '\\' || next == '$' || next == '`' || next == '\n') {
-                if (next != '\n') { argument += next; started = true; }
-            } else { argument += c; argument += next; started = true; }
-        } else if ((c == '"' || c == '\'') && (!quote || quote == c)) {
-            quote = quote ? 0 : c;
-            started = true;
-        } else { argument += c; started = true; }
-    }
-    if (quote) throw std::runtime_error("unterminated quote in compile database command");
-    if (started) result.emplace_back(std::move(argument));
-    return result;
-#else
-
-    J::Array result;
-    size_t p = 0;
-    while (p < command.size()) {
-        while (p < command.size() && (command[p] == ' ' || command[p] == '\t')) ++p;
-        if (p == command.size()) break;
-        std::string argument;
-        bool quoted = false;
-        while (p < command.size() && (quoted || (command[p] != ' ' && command[p] != '\t'))) {
-            size_t slashes = 0;
-            while (p < command.size() && command[p] == '\\') { ++slashes; ++p; }
-            if (p < command.size() && command[p] == '"') {
-                argument.append(slashes / 2, '\\');
-                if (slashes % 2) { argument.push_back('"'); ++p; }
-                else if (quoted && p + 1 < command.size() && command[p + 1] == '"') {
-                    argument.push_back('"'); p += 2;
-                } else { quoted = !quoted; ++p; }
-            } else {
-                argument.append(slashes, '\\');
-                if (p < command.size() && (quoted || (command[p] != ' ' && command[p] != '\t')))
-                    argument.push_back(command[p++]);
-                else break;
-            }
-        }
-        result.emplace_back(std::move(argument));
-    }
-    return result;
-
-#endif
-}
 struct CompilePathLess {
     bool operator()(const std::wstring& a, const std::wstring& b) const {
 #if defined(__linux__)

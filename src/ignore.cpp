@@ -277,11 +277,16 @@ std::wstring environment(const wchar_t* name) {
     return value ? unicode::wide(value) : std::wstring{};
 #else
 
-    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
-    if (!size) return {};
-    std::wstring value(size, L'\0');
-    value.resize(GetEnvironmentVariableW(name, value.data(), size));
-    return value;
+    // Another thread can change the value between the size query and the read; the read then reports the new size.
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+        if (!size) return {};
+        std::wstring value(size, L'\0');
+        const DWORD written = GetEnvironmentVariableW(name, value.data(), size);
+        if (!written) return {};
+        if (written < size) { value.resize(written); return value; }
+    }
+    return {};
 #endif
 }
 

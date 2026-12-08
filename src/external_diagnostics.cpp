@@ -293,6 +293,9 @@ Json external_diagnostics(const std::string& kind, const Json& arguments, const 
         if (size_error || config_size > 65536)
             throw std::runtime_error("checks.json must be a readable file of at most 64 KiB");
         const auto config_source = read_source_text(context, path_text(config_path));
+        // The size check above raced with any writer; hold the bound on the bytes actually parsed.
+        if (config_source.text.size() > 65536)
+            throw std::runtime_error("checks.json must be a readable file of at most 64 KiB");
         const J config = J::parse(config_source.text);
         (void)config.object();
         const J* setting = config.get(kind);

@@ -502,6 +502,7 @@ J evaluate_dotnet_project(const Config& config, const fs::path& project,
             DWORD got = 0;
             if (!ReadFile(output.h, buffer, std::min<DWORD>(available, sizeof(buffer)), &got, nullptr) || !got)
                 fail("cannot read MSBuild evaluation output");
+            if (static_cast<size_t>(got) > (256ull << 20) - captured.size()) fail("MSBuild evaluation exceeds 256 MiB");
             captured.append(buffer, got);
         } else if (WaitForSingleObject(process.h, 10) == WAIT_OBJECT_0) {
             if (!PeekNamedPipe(output.h, nullptr, 0, nullptr, &available, nullptr) || !available) break;
@@ -1824,7 +1825,9 @@ private:
                         size_t consumed = 0;
                         const size_t first = value.find_first_not_of(" \t");
                         if (first == std::string::npos || value[first] < '0' || value[first] > '9') fail("invalid LSP Content-Length");
-                        const unsigned long long parsed = std::stoull(value, &consumed);
+                        unsigned long long parsed = 0;
+                        try { parsed = std::stoull(value, &consumed); }
+                        catch (const std::exception&) { fail("invalid LSP Content-Length"); }
                         if (parsed > std::numeric_limits<size_t>::max() ||
                             value.find_first_not_of(" \t", consumed) != std::string::npos) fail("invalid LSP Content-Length");
                         length = static_cast<size_t>(parsed); found = true;
@@ -5638,7 +5641,8 @@ std::string require_text_access(const SourceText& source, const Json& arguments,
     std::replace(json_path.begin(), json_path.end(), '\\', '/');
     const std::string next = " Edit it with the lsp tool: method=edit.replace_in_symbol, arguments={\"relative_path\":\"" +
         json_path + "\",\"name_path\":\"<Class/Method>\",\"needle\":\"<old text>\",\"repl\":\"<new text>\"}; imports and "
-        "other lines outside symbols: method=edit.replace_outside_symbols with relative_path, needle and repl.";
+        "other lines outside symbols: method=edit.replace_outside_symbols with relative_path, needle and repl; blank or "
+        "other lines between symbols: method=edit.delete_lines without allow_text_fallback.";
     if (!allow_fallback)
         throw UsageError(path + ": Text edits require the direct lsp tool for programming files and XML." + next +
                          " Text fallback requires allow_text_fallback=true and an unavailable or failing language server");
@@ -8429,8 +8433,16 @@ std::string edited_symbol_text(const SourceText& source, const Symbol& symbol,
         (source.text.find('\n') == std::string::npos && source.text.find('\r') != std::string::npos ? L"\r" : L"\n");
     auto trim_end = [&] { while (!replacement.empty() && edit_space(replacement.back())) replacement.pop_back(); };
     if ((operation == "insert_before" || operation == "insert_after") && replacement.empty()) return source.text;
-    const auto starts_newline = [&] { return !replacement.empty() && (replacement.front() == L'\r' || replacement.front() == L'\n'); };
-    const auto ends_newline = [&] { return !replacement.empty() && (replacement.back() == L'\r' || replacement.back() == L'\n'); };
+    // Serena's layout (code_editor.py insert_before_symbol/insert_after_symbol): an inserted definition keeps one blank
+    // line from a neighbouring class, interface, struct, method, constructor or function; blank lines the caller put
+    // on that side are kept when there are more. Other kinds (a namespace, a field) get no forced separator.
+    const bool spaced = symbol.kind == 5 || symbol.kind == 6 || symbol.kind == 9 || symbol.kind == 11 ||
+                        symbol.kind == 12 || symbol.kind == 23;
+    const auto repeat_eol = [&](size_t count) {
+        std::wstring out;
+        for (size_t i = 0; i < count; ++i) out += eol;
+        return out;
+    };
     if (operation == "symbol") {
         // Some servers include a final line break in the range; retain separators and indentation outside the definition.
         while (begin < end && edit_space(text[begin])) ++begin;
@@ -8447,12 +8459,24 @@ std::string edited_symbol_text(const SourceText& source, const Symbol& symbol,
     } else if (operation == "insert_before") {
         if (!only_indent(line_start, begin))
             fail("insert_before cannot split an inline definition; replace the containing symbol instead");
-        if (!ends_newline()) replacement += eol;
+        size_t breaks = 0;  // line breaks in the trailing whitespace: one ends the text, the rest are blank lines
+        for (size_t at = replacement.size(); at > 0 && edit_space(replacement[at - 1]); --at)
+            if (replacement[at - 1] == L'\n' || (replacement[at - 1] == L'\r' && (at == replacement.size() || replacement[at] != L'\n')))
+                ++breaks;
+        trim_end();
+        replacement += repeat_eol(std::max<size_t>(spaced ? 2 : 1, breaks));
         begin = end = line_start;
     } else if (operation == "insert_after") {
         if (text.substr(begin, end - begin) == wide(symbol.name))
             fail("cannot insert_after an identifier-only symbol; use insert_before or replace its containing symbol");
-        if (!ends_newline()) replacement += eol;
+        size_t first = 0, leading = 0;  // leading line breaks are blank lines between the symbol and the text
+        while (first < replacement.size() && (replacement[first] == L'\r' || replacement[first] == L'\n')) {
+            if (replacement[first] == L'\n' || first + 1 == replacement.size() || replacement[first + 1] != L'\n') ++leading;
+            ++first;
+        }
+        replacement.erase(0, first);
+        trim_end();
+        replacement = repeat_eol(std::max<size_t>(spaced ? 1 : 0, leading)) + replacement + eol;
         // An exclusive end at column zero already points at the insertion line.
         if (symbol.extent.end.column == 0) begin = end;
         else {
@@ -8465,7 +8489,7 @@ std::string edited_symbol_text(const SourceText& source, const Symbol& symbol,
                 fail("insert_after requires the definition to end on its own line");
             if (next == std::wstring::npos) {
                 begin = text.size();
-                if (!starts_newline()) replacement = eol + replacement;
+                replacement = eol + replacement;  // ends the symbol's last line; blank lines follow it
             }
             else {
                 begin = next + 1;
@@ -8861,7 +8885,7 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
     if (const std::string requested = str(arguments, "operation", "symbol");
         (requested == "replace_in_symbol" || requested == "replace_outside_symbols") && literal_needle_absent(source, arguments))
         fail(requested == "replace_in_symbol" ? "no occurrences inside the selected symbol; nothing written"
-                                              : "no occurrences outside protected symbols; nothing written");
+                                              : "no occurrences in the file; nothing written");
     const auto config = configuration(source, context, cancelled);
     if (!config) server_fail(missing_server_message(source));
     auto session = session_for(*config);
@@ -8900,12 +8924,20 @@ Json lsp_edit(const Json& arguments, const SearchContext& context,
         std::string operation = str(arguments, "operation", "symbol");
         if (operation == "auto") operation = "symbol";
         const std::string name = str(arguments, "name_path");
-        const bool outside = operation == "replace_outside_symbols" || operation == "insert_outside_symbols";
+        // delete_lines reaches here for a code file (files.cpp): its lines must touch no protected symbol.
+        const bool line_delete = operation == "delete_lines";
+        const bool outside = operation == "replace_outside_symbols" || operation == "insert_outside_symbols" || line_delete;
         if (outside) {
             if (arguments.get("name_path") || arguments.get("column")) fail("outside-symbol edits do not accept name_path or column");
-            for (const char* key : {"paths_include_glob", "paths_exclude_glob", "occurrence_ids", "expected_count", "start_line", "end_line"})
+            for (const char* key : {"paths_include_glob", "paths_exclude_glob", "occurrence_ids", "expected_count"})
                 if (arguments.get(key)) fail(std::string(key) + " is not valid for outside-symbol edits");
-            if (operation == "insert_outside_symbols") {
+            if (!line_delete)
+                for (const char* key : {"start_line", "end_line"})
+                    if (arguments.get(key)) fail(std::string(key) + " is not valid for outside-symbol edits");
+            if (line_delete) {
+                for (const char* key : {"needle", "repl", "mode", "allow_multiple_occurrences", "new_text", "line"})
+                    if (arguments.get(key)) fail(std::string(key) + " is not valid for delete_lines");
+            } else if (operation == "insert_outside_symbols") {
                 for (const char* key : {"needle", "repl", "mode", "allow_multiple_occurrences"})
                     if (arguments.get(key)) fail(std::string(key) + " is not valid for outside-symbol insertion");
             } else if (arguments.get("new_text")) fail("replace_outside_symbols uses repl, not new_text");

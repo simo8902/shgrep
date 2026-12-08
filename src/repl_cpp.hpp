@@ -49,7 +49,22 @@ public:
     std::string string() const { return data.string(); }
     operator std::string() const { return data.string(); }
     int64_t integer() const { return data.integer(); }
+    // Any JSON number as double (integers included); other types throw like integer().
+    double number() const {
+        if (const auto* real = std::get_if<double>(&data.value)) return *real;
+        return static_cast<double>(data.integer());
+    }
     bool boolean() const { return data.boolean(); }
+    // Type tests, named as in nlohmann::json so habitual checks compile.
+    bool is_null() const { return std::holds_alternative<std::nullptr_t>(data.value); }
+    bool is_boolean() const { return std::holds_alternative<bool>(data.value); }
+    bool is_number_integer() const { return std::holds_alternative<int64_t>(data.value); }
+    bool is_number_float() const { return std::holds_alternative<double>(data.value); }
+    bool is_number() const { return is_number_integer() || is_number_float(); }
+    bool is_string() const { return std::holds_alternative<std::string>(data.value); }
+    bool is_array() const { return std::holds_alternative<Json::Array>(data.value); }
+    bool is_object() const { return std::holds_alternative<Json::Object>(data.value); }
+    bool contains(const std::string& key) const { return data.get(key) != nullptr; }
     // dump(2) and dump(4) indent like nlohmann::json, for printing; dump() stays compact. Agents write dump(2) by habit,
     //   and a cell that fails to compile costs a round trip.
     std::string dump(int indent = -1) const {

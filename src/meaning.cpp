@@ -136,7 +136,7 @@ std::string progress() {
 
 [[noreturn]] void meaning_failure(const std::string& cause) {
     throw MeaningUnavailable("MEANING SEARCH FAILURE - tell the user: " + cause +
-                             " Text search, file tools and LSP still work.", false);
+                             " Text search, file tools and LSP still work while Loom is available.", false);
 }
 
 // Windows paths compare case-insensitively and with either slash.
@@ -448,6 +448,7 @@ void write_saved(const Index& index, const SearchContext& context, const fs::pat
     put_string(out, identity);
     put_u64(out, dimensions);
     put_u64(out, index.files.size());
+    const uint64_t limit = max_saved_bytes();
     for (const auto& [key, entry] : index.files) {
         put_string(out, key);
         put_string(out, entry.sha256);
@@ -463,11 +464,15 @@ void write_saved(const Index& index, const SearchContext& context, const fs::pat
             put_string(out, chunk.text);
             if (chunk.vector.size() != dimensions) throw std::runtime_error("a chunk has no vector");
             out.append(reinterpret_cast<const char*>(chunk.vector.data()), dimensions * sizeof(float));
+            // Stop at the first byte over the limit: this index is not saved either way, and serializing the rest
+            // would grow memory past the limit the check exists to enforce.
+            if (out.size() > limit) break;
         }
+        if (out.size() > limit) break;
     }
-    if (out.size() > max_saved_bytes()) {
+    if (out.size() > limit) {
         index_log(true, "meaning index: not saved; " + std::to_string(out.size() >> 20) + " MiB is over the " +
-                            std::to_string(max_saved_bytes() >> 20) + " MiB cache limit (raise SHGREP_MEANING_MAX_FILES "
+                            std::to_string(limit >> 20) + " MiB cache limit (raise SHGREP_MEANING_MAX_FILES "
                             "or list vendored folders in .shignore)");
         return;
     }
@@ -734,12 +739,7 @@ void refresh(const SearchContext& context, Clock::time_point deadline, const std
             }
         documents.reserve(targets.size());
         for (size_t i = 0; i < targets.size(); ++i) documents.push_back({titles[i], texts[i]});
-        std::vector<std::vector<float>> vectors;
-        try {
-            vectors = outside_index_lock([&] { return embed_documents(documents, deadline, cancelled); });
-        } catch (const EmbedFailure& error) {
-            meaning_failure(std::string(error.what()) + ".");
-        }
+        auto vectors = outside_index_lock([&] { return embed_documents(documents, deadline, cancelled); });
         for (size_t i = 0; i < targets.size(); ++i) targets[i]->vector = std::move(vectors[i]);
         for (auto& [key, entry] : pending) {
             index.files[key] = std::move(entry);
@@ -894,15 +894,6 @@ void refresh(const SearchContext& context, Clock::time_point deadline, const std
     lap(slot(timings, &MeaningProfile::finish_us), mark);
 }
 
-std::vector<float> question_vector(const std::string& question, Clock::time_point deadline,
-                                   const std::shared_ptr<std::atomic_bool>& cancelled) {
-    try {
-        return embed_query(question, deadline, cancelled);
-    } catch (const EmbedFailure& error) {
-        meaning_failure(std::string(error.what()) + ".");
-    }
-}
-
 double dot(const std::vector<float>& a, const std::vector<float>& b) {
     double sum = 0;
     const size_t n = std::min(a.size(), b.size());
@@ -971,7 +962,7 @@ void start_meaning_index(const SearchContext& context) {
     // runs while static state it uses (LSP sessions, logs) is destroyed. The thread keeps its own copy of the context.
     b.thread = std::thread([context, stop = b.stop] {
         try {
-            // Waits for the model (its own failure is reported by the first question), then builds the index.
+            // Probes Loom before starting index work. A query can retry if the service starts later.
             (void)embed_query("ready", Clock::now() + std::chrono::hours(1), stop);
             // Files whose language server was still starting are skipped; try those again a few times.
             for (int attempt = 0; attempt < 5 && !stop->load(); ++attempt) {
@@ -1038,7 +1029,7 @@ Json meaning_search(const Json& arguments, const SearchContext& context,
     const auto search_started = Clock::now();
 
     const std::vector<float> q = shared && !shared->vector.empty() ? shared->vector :
-        question_vector(question, deadline, cancelled);
+        embed_query(question, deadline, cancelled);
     auto mark = lap(slot(profile, &MeaningProfile::embed_query_us), search_started);
     auto& index = meaning_index();
     const fs::path root = workspace_root(context);
@@ -1260,7 +1251,7 @@ Ranker::DenseScorer meaning_hunk_scorer(const std::string& intent, const SearchC
         if (meaning_index().background_refresh.load())
             throw MeaningUnavailable("the meaning index is still building (" + progress() + ")", true);
         std::vector<float> q = shared && !shared->vector.empty() ? shared->vector :
-            question_vector(intent, deadline, cancelled);
+            embed_query(intent, deadline, cancelled);
         std::unique_lock<std::timed_mutex> held;
         refresh(context, deadline, cancelled, false, held);
         auto& index = meaning_index();

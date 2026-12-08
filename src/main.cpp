@@ -1171,6 +1171,11 @@ public:
                           R"({"calls":[{"method":"fs.find_files","arguments":{"substring":"filename"}}]})"
                           ". "
                           "Use the returned path, or start shgrep with --root set to the intended checkout.";
+        // A field of the wrong JSON type (json.cpp wrong_type): the same values fail again, whatever the route.
+        if (first_line.find("JSON value is ") != std::string_view::npos &&
+            first_line.find(", expected ") != std::string_view::npos)
+            return lead + "send numbers, true/false and lists as JSON values, not quoted text: "
+                          R"("context_bytes": 48, "roots": ["a.bin", "b.bin"].)";
         if (count < 2) return {};
         if (tool == "repl") {
             return lead + "Use s.info(\"fs\"), s.info(\"lsp\"), or s.info(\"edit\") for available calls, "
@@ -1179,8 +1184,10 @@ public:
         if (tool == "lsp")
             return lead + "search with intent (the task in words) to find where it is, or lsp.find_symbol with "
                           "name_path_pattern set to the last name and substring_matching=true to see the names that exist.";
-        if (tool == "search" || tool == "search_bytes")
+        if (tool == "search")
             return lead + "find_files to check the path and file names, or drop include, types and exclude.";
+        if (tool == "search_bytes")
+            return lead + "find_files to check the path; scan one file with path, several with roots.";
         if (tool == "read_file" || tool == "file_info" || tool == "list_dir")
             return lead + "find_files with a substring of the file name to get its exact path.";
         if (tool == "edit_file" || tool == "write_file" || tool == "delete_file" || tool == "move_file")
@@ -1365,6 +1372,7 @@ int main(int argc, char** argv) {
     }
 #endif
     if (context.allowed_roots.empty()) context.allowed_roots.push_back(std::filesystem::current_path());
+    shgrep::prefer_workspace_root(context);
     // SHGREP_READ_ONLY=1 is --read-only for hosts that configure servers by environment. Both are read here, before
     // the first tools/list: the tool list never changes during a session (a changed list invalidates the client's
     // prompt cache), so a read-only session lists no write tool from its first turn.
@@ -1376,10 +1384,8 @@ int main(int argc, char** argv) {
     (void)read_only_setting;
     if (const char* setting = std::getenv("SHGREP_READ_ONLY"); setting && std::string_view(setting) == "1") context.read_only = true;
 #endif
-    // SHGREP_TOOLSET=compact lists the compact toolset (SearchContext::compact_toolset): six tools, one line of
-    // instructions per tool, and ranked search hunks that carry their enclosing block. Read here for the same reason
-    // as SHGREP_READ_ONLY: the tool list is fixed for the session. Unset or full keeps the full list; the flat tool
-    // names are callable either way.
+    // The tool profile is fixed for the session. Flat tools and repl are listed together by default, so each call
+    // takes its cheaper route; only SHGREP_TOOLSET=repl or code hides the flat tools.
     wchar_t toolset_setting[16];
 #if defined(_WIN32)
     const DWORD toolset_length = GetEnvironmentVariableW(L"SHGREP_TOOLSET", toolset_setting, 16);
@@ -1397,13 +1403,11 @@ int main(int argc, char** argv) {
     const bool toolset_compact = toolset_set && std::string_view(configured_toolset) == "compact";
     const bool toolset_full = toolset_set && std::string_view(configured_toolset) == "full";
 #endif
-    // Compact is the default: the listing is resent with every model request, and the schema text is a third to a
-    // half of it (arXiv 2611.singh2026tooldocs: removing tool descriptions costs no measurable success). SHGREP_TOOLSET
-    // =full restores the long listing; every flat tool stays callable either way.
+    const bool unknown_toolset = toolset_set && !toolset_full && !toolset_compact && !toolset_code && !toolset_repl;
     context.compact_toolset = !toolset_full;
     context.repl_only = (toolset_repl || toolset_code) && !context.read_only;
     context.code_mode = toolset_code && context.repl_only;
-    if (toolset_set && !toolset_full && !toolset_compact && !toolset_code && !toolset_repl)
+    if (unknown_toolset)
         std::fprintf(stderr, "shgrep: unknown SHGREP_TOOLSET; using compact (valid: compact, full, repl, code)\n");
     // SAFETY: the live index writes into the workspace (.shgrep\index files and sync cookies), so --read-only turns
     // it off whatever the order of the flags; searches then walk unless they pass index: true for an existing snapshot.
@@ -1448,8 +1452,6 @@ int main(int argc, char** argv) {
     if (context.live_index) shgrep::start_live_indexes(context);
     else shgrep::open_workspace_log(context);
     shgrep::start_language_servers(context);
-    // GPU build: the DLLs and the embedding model load in the background; ranked searches wait for them (#87).
-    shgrep::start_embedder();
     shgrep::start_meaning_index(context);
     // The health check runs while the client finishes its handshake; the first tool result of the session carries it.
     const std::shared_future<std::string> health = std::async(std::launch::async, [&context, &logs] {
@@ -1553,9 +1555,8 @@ int main(int argc, char** argv) {
                                                   {"description", context.read_only
                                                       ? "Read-only code search and file reading for this workspace: ranked "
                                                         "text search, file and folder listing, file reads."
-                                                      : "Code search, reading and editing for this workspace: ranked text "
-                                                        "search, file reads, language-server navigation (definitions, "
-                                                        "references, symbol reads, renames) and text and symbol edits."}}},
+                                                      : "Use repl first for workspace search, file reads, symbol navigation "
+                                                        "and edits. Batch reads and request Loom reranking for candidate evidence."}}},
                                               {"instructions", instructions}}));
                 logs.write(LogLevel::info, "MCP client initialized");
                 // Phase 1: warm every configured language server now, while the client is still preparing its first
@@ -1593,10 +1594,11 @@ int main(int argc, char** argv) {
                     std::holds_alternative<Json::Object>(arguments.value) && arguments.get("continue") &&
                     !arguments.get("op") && !arguments.get("operation");
                 if (context.repl_only && tool_name != "repl") {
-                    send_error(id, -32602, "this tool profile exposes only repl");
+                    send_error(id, -32602, "use repl with calls containing method and arguments, or code for a C++ cell");
                     continue;
                 }
-                if (tool_name == "repl" && arguments.get("continue") && (arguments.get("code") || arguments.get("calls"))) {
+                if (tool_name == "repl" && arguments.get("continue") &&
+                    (arguments.get("code") || arguments.get("calls") || arguments.get("rerank_query"))) {
                     send_error(id, -32602, "use continue alone to retrieve a saved cell result");
                     continue;
                 }
@@ -1734,7 +1736,13 @@ int main(int argc, char** argv) {
                         }
                         uint32_t preview_bytes = 0;
                         std::optional<bool> code_truncation;
+                        const Json* rerank_query = nullptr;
                         if (tool_name == "repl") {
+                            rerank_query = arguments.get("rerank_query");
+                            if (rerank_query && (!std::holds_alternative<std::string>(rerank_query->value) ||
+                                rerank_query->string().size() > 4096 ||
+                                rerank_query->string().find_first_not_of(" \t\r\n") == std::string::npos))
+                                throw shgrep::UsageError("rerank_query must be a nonblank string of at most 4096 UTF-8 bytes");
                             if (const Json* setting = arguments.get("truncate")) {
                                 if (!arguments.get("code") || arguments.get("continue") || arguments.get("preview_bytes"))
                                     throw shgrep::UsageError("truncate requires code and cannot be combined with continue or preview_bytes");
@@ -1774,6 +1782,7 @@ int main(int argc, char** argv) {
                                 if (tool_name == "repl") {
                                     object.erase("preview_bytes");
                                     object.erase("truncate");
+                                    object.erase("rerank_query");
                                 }
                                 if (tool_name == "lsp") object["timeout_ms"] = timeout;
                             }
@@ -1793,6 +1802,17 @@ int main(int argc, char** argv) {
                                                   (uncapped || offload_output) ? &stream : nullptr,
                                                   (uncapped || offload_output) ? 0 : max_continuation_bytes);
                             has_result = true;
+                            std::string inferred_query;
+                            if (tool_name == "repl" && shgrep::embed_built() && !rerank_query && !arguments.get("code"))
+                                inferred_query = shgrep::repl_batch_intent(arguments);
+                            if (rerank_query || !inferred_query.empty()) {
+                                const std::string ranking_note = shgrep::rerank_repl_output(
+                                    result, rerank_query ? rerank_query->string() : inferred_query, !arguments.get("code"), flag);
+                                if (!ranking_note.empty()) {
+                                    if (!notice.empty() && !notice.ends_with('\n')) notice += '\n';
+                                    notice += ranking_note;
+                                }
+                            }
                             // A batch-only repl reply goes out as text sections, not one JSON array: the array escaped
                             // every newline as \u000a and cost 25% more tokens for the same results (97 Harbor replies,
                             // bench/REPL-LOSS-INVESTIGATION-2026-11-24.md). Its notes stay first. preview_bytes keeps
@@ -2008,9 +2028,6 @@ int main(int argc, char** argv) {
     // warm-up thread has already finished.
     shgrep::stop_language_server_warmup();
     shgrep::index_log(false, "shutdown: language servers stopped");
-    // A model load still running when the client disconnects keeps its thread inside the GPU runtime, and exiting
-    // under it never finishes; a load takes seconds, so wait for it (bounded) instead.
-    shgrep::embed_finish_loading(std::chrono::minutes(2));
     health.wait();
     shgrep::index_log(false, "shutdown: done; the process exits next");
     logs.write(LogLevel::info, "MCP server stopped");

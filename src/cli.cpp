@@ -153,8 +153,8 @@ std::string usage_text() {
           "  --extension EXT          Restrict file extension; repeatable\n"
           "  --path-filter TEXT       Substring filter on relative path\n"
           "  --no-ignore              Ignore .gitignore, .ignore and .shignore rules\n"
-          "  --allow-text-fallback    Read programming/XML text only when LSP is unavailable or fails\n"
-          "                           Otherwise programming/XML files are skipped; use MCP repl s.lsp\n"
+          "  --allow-text-fallback    Semantic lookups may return whole-word text matches when LSP fails\n"
+          "                           Without this flag such a lookup fails; text searches read every file type\n"
           "  --hidden                 Include hidden files and directories\n"
           "  --max-file-bytes N       Text file size limit, default 268435456\n"
           "\n"
@@ -638,7 +638,9 @@ int run_cli(int argc, CliArgument argv) {
                 else if (option == L"--max-block-lines") key = "max_block_lines";
                 else throw std::runtime_error("unknown option: " + utf8(option));
                 size_t consumed = 0;
-                int64_t number = std::stoll(value, &consumed, 10);
+                int64_t number = 0;
+                try { number = std::stoll(value, &consumed, 10); }
+                catch (const std::exception&) { throw std::runtime_error("invalid number for " + utf8(option)); }
                 if (consumed != value.size()) throw std::runtime_error("invalid number for " + utf8(option));
                 args[key] = number;
             }

@@ -17,6 +17,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/BinaryFormat/Magic.h>
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/COFF.h>
 #include <llvm/Support/DynamicLibrary.h>
@@ -29,13 +30,16 @@
 #include <malloc.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -89,10 +93,12 @@ static_assert(sizeof(EmutlsControl) == 32 && offsetof(EmutlsControl, initial) ==
 std::mutex emutls_mutex;
 uintptr_t emutls_slots = 0;  // emutls_mutex
 
-// Dynamic initializers of thread_local variables (.CRT$XDU entries), in link order. Append-only.
+// Dynamic initializers of thread_local variables (.CRT$XDU entries), in link order. Append-only: every thread keeps
+// its position in this vector, so a removed entry becomes a null slot instead of shortening it.
 std::mutex tls_initializer_mutex;
-std::vector<void (*)()> tls_initializers;            // tls_initializer_mutex
+std::vector<void (*)()> tls_initializers;            // tls_initializer_mutex; null once its resource was removed
 std::unordered_set<uint64_t> tls_initializer_seen;   // tls_initializer_mutex
+std::map<llvm::orc::ResourceKey, std::vector<uint64_t>> tls_initializer_keys;  // tls_initializer_mutex
 std::atomic<size_t> tls_initializer_count{0};
 
 // One per thread that touched cell TLS. A thread's destructors run when it exits; the execution thread runs its own
@@ -168,7 +174,7 @@ void shgrep_dyn_tls_on_demand_init() noexcept {
             initializer = tls_initializers[thread.initializers_run];
         }
         ++thread.initializers_run;
-        initializer();
+        if (initializer) initializer();  // null: the initializer code was unloaded
     }
     thread.initializing = false;
 }
@@ -176,12 +182,38 @@ void shgrep_dyn_tls_on_demand_init() noexcept {
 // Named by Clang's /include:__dyn_tls_init directive; dynamic TLS initialization runs on demand instead.
 void shgrep_dyn_tls_init(void*, unsigned long, void*) noexcept {}
 
-void register_tls_initializers(const std::vector<uint64_t>& addresses) {
+void register_tls_initializers(llvm::orc::ResourceKey key, const std::vector<uint64_t>& addresses) {
     std::lock_guard lock(tls_initializer_mutex);
-    for (const auto address : addresses)
-        if (tls_initializer_seen.insert(address).second)
-            tls_initializers.push_back(reinterpret_cast<void (*)()>(static_cast<uintptr_t>(address)));
+    auto& registered = tls_initializer_keys[key];
+    for (const auto address : addresses) {
+        if (!tls_initializer_seen.insert(address).second) continue;
+        tls_initializers.push_back(reinterpret_cast<void (*)()>(static_cast<uintptr_t>(address)));
+        registered.push_back(address);
+    }
     tls_initializer_count.store(tls_initializers.size(), std::memory_order_release);
+}
+
+// Cling unloads a rolled-back transaction's code; its initializers must not run for a thread that starts later.
+void unregister_tls_initializers(llvm::orc::ResourceKey key) {
+    std::lock_guard lock(tls_initializer_mutex);
+    const auto found = tls_initializer_keys.find(key);
+    if (found == tls_initializer_keys.end()) return;
+    for (const auto address : found->second) {
+        for (auto& initializer : tls_initializers)
+            if (initializer && reinterpret_cast<uintptr_t>(initializer) == address) { initializer = nullptr; break; }
+        tls_initializer_seen.erase(address);
+    }
+    tls_initializer_keys.erase(found);
+}
+
+void transfer_tls_initializers(llvm::orc::ResourceKey destination, llvm::orc::ResourceKey source) {
+    std::lock_guard lock(tls_initializer_mutex);
+    const auto found = tls_initializer_keys.find(source);
+    if (found == tls_initializer_keys.end()) return;
+    auto addresses = std::move(found->second);
+    tls_initializer_keys.erase(found);
+    auto& target = tls_initializer_keys[destination];
+    target.insert(target.end(), addresses.begin(), addresses.end());
 }
 
 // ---- Thread-safe function-local statics -----------------------------------------------------------------------
@@ -429,18 +461,110 @@ public:
             addresses = std::move(found->second);
             found_.erase(found);
         }
-        register_tls_initializers(addresses);
-        return llvm::Error::success();
+        return responsibility.withResourceKeyDo([&](llvm::orc::ResourceKey key) {
+            register_tls_initializers(key, addresses);
+        });
     }
     llvm::Error notifyFailed(llvm::orc::MaterializationResponsibility& responsibility) override {
         std::lock_guard lock(mutex_);
         found_.erase(&responsibility);
         return llvm::Error::success();
     }
-    llvm::Error notifyRemovingResources(llvm::orc::JITDylib&, llvm::orc::ResourceKey) override {
+    llvm::Error notifyRemovingResources(llvm::orc::JITDylib&, llvm::orc::ResourceKey key) override {
+        unregister_tls_initializers(key);
         return llvm::Error::success();
     }
-    void notifyTransferringResources(llvm::orc::JITDylib&, llvm::orc::ResourceKey, llvm::orc::ResourceKey) override {}
+    void notifyTransferringResources(llvm::orc::JITDylib&, llvm::orc::ResourceKey destination,
+                                     llvm::orc::ResourceKey source) override {
+        transfer_tls_initializers(destination, source);
+    }
+};
+
+// ---- Crash symbols --------------------------------------------------------------------------------------------
+// Named defined symbols of every emitted graph, by address, for describe_jit_address. Entries follow ORC resource
+// keys, so code that Cling unloads (a rolled-back transaction) leaves the table with its memory.
+struct JitSymbol {
+    uint64_t end = 0;
+    std::string name;
+    std::shared_ptr<const std::string> object;
+    llvm::orc::ResourceKey key = 0;
+};
+std::mutex jit_symbol_mutex;
+std::map<uint64_t, JitSymbol> jit_symbols;                            // jit_symbol_mutex; by start address
+std::map<llvm::orc::ResourceKey, std::vector<uint64_t>> jit_symbol_keys;  // jit_symbol_mutex; starts per key
+
+class CrashSymbolPlugin final : public llvm::orc::LinkGraphLinkingLayer::Plugin {
+    struct Pending {
+        std::shared_ptr<const std::string> object;
+        std::vector<std::pair<uint64_t, JitSymbol>> symbols;
+    };
+    std::mutex mutex_;
+    std::map<const llvm::orc::MaterializationResponsibility*, Pending> pending_;  // mutex_
+
+public:
+    void modifyPassConfig(llvm::orc::MaterializationResponsibility& responsibility, llvm::jitlink::LinkGraph&,
+                          llvm::jitlink::PassConfiguration& config) override {
+        config.PostFixupPasses.push_back([this, &responsibility](llvm::jitlink::LinkGraph& graph) -> llvm::Error {
+            Pending found{std::make_shared<const std::string>(graph.getName()), {}};
+            for (const auto* symbol : graph.defined_symbols()) {
+                if (!symbol->hasName() || !symbol->getSize()) continue;
+                const uint64_t start = symbol->getAddress().getValue();
+                found.symbols.emplace_back(start, JitSymbol{start + symbol->getSize(), (*symbol->getName()).str(),
+                                                            found.object, 0});
+            }
+            std::lock_guard lock(mutex_);
+            pending_[&responsibility] = std::move(found);
+            return llvm::Error::success();
+        });
+    }
+    llvm::Error notifyEmitted(llvm::orc::MaterializationResponsibility& responsibility) override {
+        Pending found;
+        {
+            std::lock_guard lock(mutex_);
+            const auto it = pending_.find(&responsibility);
+            if (it == pending_.end()) return llvm::Error::success();
+            found = std::move(it->second);
+            pending_.erase(it);
+        }
+        return responsibility.withResourceKeyDo([&](llvm::orc::ResourceKey key) {
+            std::lock_guard lock(jit_symbol_mutex);
+            auto& starts = jit_symbol_keys[key];
+            for (auto& [start, symbol] : found.symbols) {
+                symbol.key = key;
+                jit_symbols.insert_or_assign(start, std::move(symbol));
+                starts.push_back(start);
+            }
+        });
+    }
+    llvm::Error notifyFailed(llvm::orc::MaterializationResponsibility& responsibility) override {
+        std::lock_guard lock(mutex_);
+        pending_.erase(&responsibility);
+        return llvm::Error::success();
+    }
+    llvm::Error notifyRemovingResources(llvm::orc::JITDylib&, llvm::orc::ResourceKey key) override {
+        std::lock_guard lock(jit_symbol_mutex);
+        const auto starts = jit_symbol_keys.find(key);
+        if (starts == jit_symbol_keys.end()) return llvm::Error::success();
+        for (const uint64_t start : starts->second)
+            if (const auto it = jit_symbols.find(start); it != jit_symbols.end() && it->second.key == key)
+                jit_symbols.erase(it);
+        jit_symbol_keys.erase(starts);
+        return llvm::Error::success();
+    }
+    void notifyTransferringResources(llvm::orc::JITDylib&, llvm::orc::ResourceKey destination,
+                                     llvm::orc::ResourceKey source) override {
+        std::lock_guard lock(jit_symbol_mutex);
+        const auto starts = jit_symbol_keys.find(source);
+        if (starts == jit_symbol_keys.end()) return;
+        std::vector<uint64_t> moved = std::move(starts->second);
+        jit_symbol_keys.erase(starts);
+        auto& target = jit_symbol_keys[destination];
+        for (const uint64_t start : moved)
+            if (const auto it = jit_symbols.find(start); it != jit_symbols.end() && it->second.key == source) {
+                it->second.key = destination;
+                target.push_back(start);
+            }
+    }
 };
 
 // ---- COFF objects ---------------------------------------------------------------------------------------------
@@ -549,7 +673,9 @@ llvm::Expected<AliasMap> read_oldnames(const std::filesystem::path& library) {
             if (!symbol) return symbol.takeError();
             index += 1 + symbol->getNumberOfAuxSymbols();
             if (!symbol->isWeakExternal()) continue;
+            // A weak external without its auxiliary record names no target; toolset oldnames.lib always stores one.
             const auto* weak = symbol->getAux<llvm::object::coff_aux_weak_external>();
+            if (!weak) continue;
             auto target = file.getSymbol(weak->TagIndex);
             if (!target) return target.takeError();
             auto name = file.getSymbolName(*symbol);
@@ -787,6 +913,13 @@ std::unique_ptr<llvm::jitlink::LinkGraph> host_graph(llvm::orc::ExecutionSession
     };
     control("__emutls_v.__tls_guard", 1, 1, nullptr);
     control("__emutls_v._Init_thread_epoch", 4, 4, &epoch_template);
+
+    // Cells can reference the precompiled MSVC STL inline timezone state without emitting its definition.
+    // Place its zero-initialized storage in the JIT reservation so direct PC-relative data references can reach it.
+    using TzdbState = std::atomic<std::chrono::tzdb_list*>;
+    auto& tzdb = graph->createMutableContentBlock(data, sizeof(TzdbState), ExecutorAddr(), alignof(TzdbState), 0, true);
+    graph->addDefinedSymbol(tzdb, 0, "?_Global_tzdb_list@chrono@std@@3U?$atomic@PEAVtzdb_list@chrono@std@@@2@A",
+                            sizeof(TzdbState), Linkage::Strong, Scope::Default, false, false);
     return graph;
 }
 
@@ -806,6 +939,7 @@ void configure_builder(llvm::orc::LLJITBuilder& builder, const shgrep::coff_jit:
             jit_reservation_bytes, std::make_unique<ReservedMemoryMapper>(*page_size, fatal));
         auto layer = std::make_unique<CellObjectLinkingLayer>(session, std::move(memory));
         layer->addPlugin(std::make_shared<CoffLinkPlugin>());  // first plugin: see CoffLinkPlugin
+        layer->addPlugin(std::make_shared<CrashSymbolPlugin>());
         return std::unique_ptr<llvm::orc::ObjectLayer>(std::move(layer));
     });
     // Cells see only Cling's runtime in the compiler backend. CRT and Windows names resolve through the MSVC import
@@ -838,7 +972,8 @@ void configure_builder(llvm::orc::LLJITBuilder& builder, const shgrep::coff_jit:
     });
     // Cling sets the compile layer's NotifyCompiled after create(); it owns each compiled module from then on.
     builder.setNotifyCreatedCallback([bridge = options.bridge, cxa_atexit = options.cxa_atexit,
-                                      oldnames = options.oldnames](llvm::orc::LLJIT& jit) -> llvm::Error {
+                                      oldnames = options.oldnames, zlib = options.zlib_dll]
+                                      (llvm::orc::LLJIT& jit) -> llvm::Error {
         jit.getIRTransformLayer().setTransform([](llvm::orc::ThreadSafeModule module,
                                                   llvm::orc::MaterializationResponsibility&)
                 -> llvm::Expected<llvm::orc::ThreadSafeModule> {
@@ -887,6 +1022,19 @@ void configure_builder(llvm::orc::LLJITBuilder& builder, const shgrep::coff_jit:
             }
         });
         order.insert(order.end(), runtime.begin(), runtime.end());
+#if defined(SHGREP_HAVE_ZLIB)
+        // Cells call zlib by its C names; the DLL exports them, so no import library or __imp_ stub is involved.
+        if (!zlib.empty()) {
+            HMODULE module = LoadLibraryW(zlib.c_str());
+            if (!module)
+                return jit_error("cannot load " + utf8(zlib) + " for C++ cells (Windows error " +
+                                 std::to_string(GetLastError()) + ")");
+            auto& library = session.createBareJITDylib("<zlib>");
+            library.addGenerator(std::make_unique<llvm::orc::DynamicLibrarySearchGenerator>(
+                llvm::sys::DynamicLibrary(module), '\0'));
+            order.emplace_back(&library, llvm::orc::JITDylibLookupFlags::MatchExportedSymbolsOnly);
+        }
+#endif
         main.setLinkOrder(std::move(order));
         jit.setPlatformSupport(std::make_unique<CellPlatformSupport>(jit));
         return llvm::Error::success();
@@ -932,6 +1080,29 @@ void shgrep::coff_jit::set_cell_runner(int (*runner)(void (*)())) { cell_runner.
 std::optional<shgrep::coff_jit::CellFailure> shgrep::coff_jit::take_cell_failure() {
     std::lock_guard lock(cell_mutex);
     return std::exchange(cell_failure, std::nullopt);
+}
+
+std::string shgrep::coff_jit::describe_jit_address(const void* address) {
+    const auto value = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(address));
+    std::string name, object;
+    uint64_t offset = 0;
+    {
+        // The exception filter runs on the faulting thread; a crash inside a link may hold the table's lock.
+        std::unique_lock lock(jit_symbol_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return {};
+        auto it = jit_symbols.upper_bound(value);
+        if (it == jit_symbols.begin()) return {};
+        --it;
+        if (value >= it->second.end) return {};
+        name = it->second.name;
+        object = it->second.object ? *it->second.object : std::string();
+        offset = value - it->first;
+    }
+    char suffix[32];
+    std::snprintf(suffix, sizeof(suffix), "+0x%llX", static_cast<unsigned long long>(offset));
+    std::string result = llvm::demangle(name) + suffix;
+    if (!object.empty()) result += " in " + object;
+    return result;
 }
 
 std::string shgrep::coff_jit::with_jit_errors(std::string error) {

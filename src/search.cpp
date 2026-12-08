@@ -513,10 +513,10 @@ Request parse_request(const std::string& tool, const Json& args, const SearchCon
         if (!context.allowed_roots.empty()) r.roots = {context.allowed_roots.front()};
     }
     else for (const auto& s : requested) r.roots.push_back(native_path(s));
-    // CONTRACT: path limits a text search to one file or folder below a configured root. Output paths stay
+    // CONTRACT: path limits a text or byte search to one file or folder below a configured root. Output paths stay
     //   relative to that root, and the named file or folder is searched even when hidden or .gitignore'd, as with
     //   rg <path>; what lies inside a named folder follows the usual rules.
-    if (!r.file_only && !r.binary && args.get("path")) {
+    if (!r.file_only && args.get("path")) {
         if (!requested.empty()) throw std::runtime_error("give path or roots, not both");
         bool directory = false;
         const SourceText target = source_descriptor(context, text(args, "path"), &directory);
@@ -2083,8 +2083,6 @@ struct Outcome {
     // counted in errors; an index build must not publish a tree with such gaps as complete.
     std::atomic<uint64_t> tree_gaps{0};
     std::atomic<uint64_t> engine_fallbacks{0};  // files an engine failed on and Hyperscan rescanned
-    std::atomic<uint64_t> skipped_lsp{0}, text_fallbacks{0};
-    std::string fallback_reason;  // guarded by mutex
     std::atomic<uint64_t> index_missing{0};     // index candidates that no longer exist
     std::atomic_bool per_file_limited{false};
     // Set only when main.cpp can stream the result: large text blocks are then kept there instead of in memory.
@@ -3406,6 +3404,10 @@ void pcre_scan(const Database& db, Worker& w, std::string_view text, Collector& 
         // Keep the worker empty if any allocation fails, so another file can retry safely.
         PcreMatchData match(pcre2_match_data_create(1, nullptr));
         PcreMatchContext context(pcre2_match_context_create(nullptr));
+        // HARDEN: bound one fallback match; the callout also aborts on cancellation and the deadline.
+        pcre2_set_match_limit(context.get(), 10000000);
+        pcre2_set_depth_limit(context.get(), 1000);
+        pcre2_set_heap_limit(context.get(), 65536);
         // PERF: the default 32 KiB JIT stack fails on deep patterns; let it grow up to 8 MiB per worker.
         PcreJitStack stack(pcre2_jit_stack_create(32 * 1024, 8 * 1024 * 1024, nullptr));
         if (!match || !context || !stack) throw std::runtime_error("PCRE2 allocation failed");
@@ -3599,7 +3601,7 @@ std::optional<TextBytes> read_text(const ScanShared& s, Worker& w, native_io::Fi
 // CONTRACT: callers record it as the file's state, as the readers do, so the file is dropped and every file finished
 //   before it keeps its results in the request's timeout summary.
 const char* run_text_scan(const ScanShared& s, Worker& w, std::string_view text, Collector& collect,
-                          bool stop_at_first, bool line_slice = false) {
+                          std::string_view display, bool stop_at_first, bool line_slice = false) {
     // An empty file has no physical lines; an empty slice still represents a real blank line.
     if (!line_slice && text.empty()) return nullptr;
     if (!line_slice && !s.r.multiline && !s.r.line_local) {
@@ -3621,7 +3623,7 @@ const char* run_text_scan(const ScanShared& s, Worker& w, std::string_view text,
                 line.pattern_lines.assign(collect.pattern_lines.size(), 0);
                 line.pattern_line_end.assign(collect.pattern_lines.size(), 0);
             }
-            if (const char* why = run_text_scan(s, w, line.text, line, stop_at_first, true)) return why;
+            if (const char* why = run_text_scan(s, w, line.text, line, display, stop_at_first, true)) return why;
             collect.found += line.found;
             if (collect.count_only) {
                 collect.lines += line.found != 0;
@@ -3645,7 +3647,8 @@ const char* run_text_scan(const ScanShared& s, Worker& w, std::string_view text,
         pcre_scan(*s.database, w, text, collect, stop_at_first, s.control);
         if (const char* why = s.control.interrupted()) return why;
         if (collect.pcre_limit)
-            throw std::runtime_error("PCRE2 could not completely search a file; no complete search result is available");
+            throw std::runtime_error("PCRE2 exceeded its match, depth or heap limit in " + std::string(display) +
+                                     "; no complete result is available. Simplify the pattern or scan a narrower path");
         return nullptr;
     }
 #else
@@ -3657,7 +3660,9 @@ const char* run_text_scan(const ScanShared& s, Worker& w, std::string_view text,
         if (engine) ++s.out.engine_fallbacks;
         hs_error_t rc = hs_scan(s.database->db.get(), text.data(), static_cast<unsigned>(text.size()), 0,
                                 w.scratch.get(), Collector::callback, &collect);
-        if (rc != HS_SUCCESS && rc != HS_SCAN_TERMINATED) throw std::runtime_error("Hyperscan text scan failed");
+        if (rc != HS_SUCCESS && rc != HS_SCAN_TERMINATED)
+            throw std::runtime_error("Hyperscan scan failed in " + std::string(display) + " (error " + std::to_string(rc) +
+                                     "); no complete result is available. Narrow the path or rescan");
     }
     return nullptr;
 }
@@ -3743,7 +3748,7 @@ void scan_text(const ScanShared& s, Worker& w, native_io::File h, uint64_t file_
     // patterns are resolved in the same call.
     collect.per_line = r.output == "lines" || collect_all;
     collect.ordered_lines = r.line_local;
-    if (const char* why = run_text_scan(s, w, view.text, collect, files_only && !collect_all)) {
+    if (const char* why = run_text_scan(s, w, view.text, collect, display, files_only && !collect_all)) {
         file_state = why;
         return;
     }
@@ -3976,7 +3981,7 @@ bool scan_large_text(const ScanShared& s, Worker& w, native_io::File h, uint64_t
         }
         if (!count_only) collect.events.reserve(std::min({per_file_left, remaining_left, 64u}));
         collect.per_line = r.output == "lines";
-        if (const char* why = run_text_scan(s, w, core_text, collect, files_only)) {
+        if (const char* why = run_text_scan(s, w, core_text, collect, display, files_only)) {
             file_state = why;
             return true;
         }
@@ -5166,10 +5171,6 @@ void put_varint(std::string& out, uint32_t value) {
 template <class T>
 void put_raw(std::string& out, const T& value) {
     out.append(reinterpret_cast<const char*>(&value), sizeof(T));
-}
-
-void pad8(std::string& out) {
-    while (out.size() % 8) out.push_back('\0');
 }
 
 struct SpillPosting {
@@ -8656,6 +8657,12 @@ int64_t default_request_timeout_ms(const std::string& name, const Json& argument
     if (name == "file_info")
         return operation == "lsp" || operation == "diagnostics" || operation == "restart" ? 180000 : 30000;
     if (name == "edit_file") {
+        // delete_lines of a code file is checked against its symbols through the language server (files.cpp).
+        if (operation == "delete_lines" && !enabled("allow_text_fallback")) {
+            const Json* path = arguments.get("path");
+            const auto* text = path ? std::get_if<std::string>(&path->value) : nullptr;
+            if (text && !text->empty() && lsp_required(native_path(*text), {})) return 180000;  // no root yet: built-in lists only
+        }
         const bool text_edit = operation == "text" || operation == "replace_content" || operation == "replace_in_files" ||
             operation == "insert_at_line" || operation == "replace_lines" || operation == "delete_lines" ||
             ((operation.empty() || operation == "auto") && !arguments.get("name_path"));
@@ -8689,6 +8696,8 @@ Json run_backend_tool(const std::string& name, const Json& arguments,
     }
     const auto deadline = request_deadline(Clock::now() + std::chrono::milliseconds(
         bounded(parsed, "timeout_ms", default_request_timeout_ms(name, parsed), 1, 300000)));
+    // Hard stop: in the GPU build no tool runs while Loom is down; the failure names the reason.
+    require_loom(deadline, cancelled);
     const bool write = is_write_tool(name);
     for (bool acquired = false;;) {
         if (cancelled && cancelled->load()) {
@@ -8729,58 +8738,6 @@ Json run_backend_tool(const std::string& name, const Json& arguments,
         throw std::runtime_error(lsp_failure_banner(e.what(), "No fallback exists for this operation; nothing was written"));
     }
 }
-
-namespace {
-// The workspace's .shignore (shgrep's own ignore file, .gitignore syntax, read after .gitignore and .ignore so it
-// wins) is created empty at startup when missing, so the user has one place to list folders shgrep should skip.
-// Returns a notice for the user while it holds no rule. Best effort: a read-only or too-broad workspace, a link, or
-// an unreadable file gets no file and no notice.
-std::string shignore_notice(const SearchContext& context) {
-    if (context.read_only || context.allowed_roots.empty() || workspace_too_broad(context)) return {};
-    const fs::path path = fs::absolute(context.allowed_roots.front()).lexically_normal() / L".shignore";
-    // Rules are read up to 1 MiB, as for every ignore file; a rule is any line that is not blank or a # comment.
-    std::string text;
-#if defined(__linux__)
-    // O_CREAT creates it when missing; O_NOFOLLOW opens a link itself, which the regular-file check then refuses.
-    try {
-        auto directory = posix_fs::open_directory(fs::absolute(context.allowed_roots.front()).lexically_normal());
-        int file;
-        do { file = openat(directory.value, ".shignore", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_CREAT, 0644); }
-        while (file < 0 && errno == EINTR);
-        if (file < 0) return {};
-        posix_fs::Descriptor opened(file);
-        if (!posix_fs::metadata(file).regular()) return {};
-        text = posix_fs::read_all(file, 1 << 20);
-    } catch (const std::runtime_error&) { return {}; }
-#else
-    // OPEN_ALWAYS creates it when missing; FILE_FLAG_OPEN_REPARSE_POINT opens a link itself, which is then refused.
-    Handle file(CreateFileW(long_path(path.wstring()).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (!file) return {};
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.h, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
-        return {};
-    text.resize(static_cast<size_t>(std::min<uint64_t>((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, 1 << 20)));
-    DWORD got = 0;
-    if (!text.empty() && !ReadFile(file.h, text.data(), static_cast<DWORD>(text.size()), &got, nullptr)) return {};
-    text.resize(got);
-#endif
-    if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
-    for (size_t pos = 0; pos < text.size();) {
-        const size_t eol = std::min(text.find('\n', pos), text.size());
-        const std::string_view line(text.data() + pos, eol - pos);
-        const size_t first = line.find_first_not_of(" \t\r");
-        if (first != std::string_view::npos && line[first] != '#') return {};
-        pos = eol + 1;
-    }
-    std::string display;
-    try_utf8(path_text(path), display);
-    return failure_banner("SHGREP NOTICE", display + " is empty. Optional: list the folders and files shgrep should skip in "
-                          "search, file listing and its index, one per line in .gitignore syntax (for example build/ or "
-                          "third_party/); it overrides .gitignore and .ignore", "Everything works without it");
-}
-} // namespace
 
 std::string health_notice(const SearchContext& context) {
     // Index status is not reported here: it goes to the index log (index_log), never into tool results. Optional
@@ -8948,11 +8905,11 @@ Json run_search_batch(const Json& arguments, const SearchContext& context,
         {"status", timed_out ? "timeout" : partial ? "partial" : "complete"}}}};
 }
 
-// CONTRACT: a meaning search whose model or index is not ready answers with keyword results, never with nothing (an
-//   empty "not ready" reply made agents rephrase and retry). The intent's words (3+ characters, stop words dropped, at
-//   most 12) become one case-insensitive alternation, ranked by BM25 alone for the intent; the reply starts with
-//   index_status warming (retry later) or unavailable (the failure banner says why), and output=json carries both as
-//   fields. An intent without a usable word rethrows the original failure.
+// CONTRACT: a meaning search whose index is still building answers with keyword results, never with nothing (an
+//   empty "not ready" reply made agents rephrase and retry). A Loom failure is not converted: it rethrows and stops
+//   the call. The intent's words (3+ characters, stop words dropped, at most 12) become one case-insensitive
+//   alternation, ranked by BM25 alone for the intent; the reply starts with index_status warming (retry later), and
+//   output=json carries it as a field. An intent without a usable word rethrows the original failure.
 Json meaning_keyword_fallback(const Json& arguments, const SearchContext& context,
                               const std::shared_ptr<std::atomic_bool>& cancelled, const MeaningUnavailable& unavailable) {
     const std::string question = text(arguments, "intent");
@@ -9346,8 +9303,12 @@ Json investigate_tool(const Json& arguments, const SearchContext& context,
                             if (listed.size() == 10) break;
                             if (listed.insert(path).second) body += "candidate: " + path + "\n";
                         }
+                    } catch (const MeaningUnavailable& unavailable) {
+                        if (!unavailable.warming) throw;  // Loom failure: stop, do not ship a keyword-only pack.
+                    } catch (const EmbedFailure&) {
+                        throw;  // require_loom policy: a Loom failure ends the tool call.
                     } catch (const std::exception&) {
-                        // A meaning index that is still building must not fail the keyword pack.
+                        // The optional expansion has its own 1 s budget; its timeout keeps the keyword pack.
                     }
                 }
             }
@@ -9455,9 +9416,9 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             if (context.require_intent && !exhaustive_text &&
                 text(arguments, "intent").find_first_not_of(" \t\r\n") == std::string::npos)
                 throw std::runtime_error("operation=text requires intent: the user's task in words. Built-in BM25 always ranks "
-                                         "the findings (an optional reranker, when running, reorders the top ones) and the "
-                                         "best 10 hunks return; for every match pass exhaustive=true; for symbols use the LSP "
-                                         "operations");
+                                         "the findings (the GPU build requires Loom to rerank, reorder and filter the top ones) "
+                                         "and the best 10 hunks return; for every match pass exhaustive=true; for symbols use "
+                                         "the LSP operations");
         }
         // GPU build (#87): LSP symbols ranked by meaning for a question in words.
         if (operation == "meaning") {
@@ -9474,6 +9435,7 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             try {
                 return meaning_search(arguments, context, cancelled);
             } catch (const MeaningUnavailable& unavailable) {
+                if (!unavailable.warming) throw;  // Loom failure: stop, do not answer from keyword results.
                 return meaning_keyword_fallback(arguments, context, cancelled, unavailable);
             }
         }
@@ -9556,8 +9518,8 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         ranker->raise_return_limit(std::min(requested_results, max_ranked_hunks));
         if (requested_results > 10 && requested_output == SIZE_MAX) requested_output = ranked_inline_bytes;
     }
-    // GPU build (#87): use meaning scores when ready; a warming index keeps keyword results usable.
-    // Other model failures still fail the search.
+    // GPU build (#87): meaning scores whenever built; a warming index keeps keyword results usable, and any Loom
+    // failure fails the search (there is no keyword-only fallback).
     if (ranking && embed_built() && !context.keyword_only)
         ranker->set_dense(meaning_hunk_scorer(intent, context, control.deadline, investigate_query), meaning_weight_for(intent));
     const int64_t began = ticks();
@@ -9595,7 +9557,8 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
         for (const auto& root : roots) if (inside(final, root.second)) { allowed = true; break; }
         if (!allowed) throw std::runtime_error("requested root is outside configured roots");
         if (!directory_root) {
-            if (r.file_only || r.binary) throw std::runtime_error("requested root is not a directory");
+            // A named file is scanned through the same walk and scan_file as a folder, for text and bytes alike.
+            if (r.file_only) throw std::runtime_error("requested root is not a directory");
             bool directory = false;
             const SourceText source = source_descriptor(context, utf8(path_text(fs::absolute(raw).lexically_normal())), &directory);
             if (directory) throw std::runtime_error("requested file changed while resolving roots");
@@ -9805,12 +9768,7 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
                                  "(path, include, patterns or max_results)");
 
     const uint64_t files = out.files.load(), errors = out.errors.load(), skipped_size = out.skipped_size.load();
-    const uint64_t skipped_lsp = out.skipped_lsp.load(), text_fallbacks = out.text_fallbacks.load();
     std::string access_note;
-    if (skipped_lsp) access_note = "[LSP required: skipped " + std::to_string(skipped_lsp) +
-        " programming/XML files before reading content; use the direct lsp tool. Semantic text fallback remains explicit]\n";
-    if (text_fallbacks) access_note += lsp_failure_banner(out.fallback_reason,
-        "Explicit text fallback for " + std::to_string(text_fallbacks) + " files without working LSP");
     std::string state = out.state;
     if (state == "complete" && out.per_file_limited.load()) state = "per_file_limit";
     if (state == "complete" && (errors || skipped_size)) state = "partial_files";
@@ -10194,9 +10152,18 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
             results = std::move(kept_results);
         }
         rank_report = ranker->report();
-        if (const Json* error = rank_report.get("rerank_error"))
-            rank_note = std::string("kept ") + (text(rank_report, "mode") == "meaning" ? "meaning and BM25" : "BM25") +
-                        " order; reranker: " + error->string();
+        const auto report_min = [&] {
+            const Json* value = rank_report.get("rerank_min");
+            if (!value) return std::string();
+            if (const auto* real = std::get_if<double>(&value->value)) return std::to_string(*real);
+            if (const auto* whole = std::get_if<int64_t>(&value->value)) return std::to_string(*whole);
+            return std::string();
+        };
+        if (const Json* scored = rank_report.get("rerank_scored"); scored && scored->integer() > 0) {
+            rank_note = "Loom reranked " + std::to_string(scored->integer()) + " candidates";
+            if (const Json* dropped = rank_report.get("rerank_dropped"); dropped && dropped->integer() > 0)
+                rank_note += ", dropped " + std::to_string(dropped->integer()) + " below score " + report_min();
+        }
         if (!meaning_warming.empty()) {
             std::get<Json::Object>(rank_report.value).emplace("index_status", "warming");
             rank_note += std::string(rank_note.empty() ? "" : ". ") +
@@ -10555,8 +10522,6 @@ Json run_unlocked(const std::string& name, const Json& arguments, const SearchCo
                                 out.skipped_binary.load(), elapsed, state)}};
         payload.emplace("results", std::move(results));
         if (!access_note.empty()) payload.emplace("access_note", access_note);
-        payload.emplace("skipped_lsp", skipped_lsp);
-        payload.emplace("text_fallbacks", text_fallbacks);
         if (ranking) payload.emplace("ranking", rank_report);
         if (show_selection)
             payload.emplace("selection", Json::Object{{"regular_files_seen", out.regular_seen.load()},
@@ -10622,9 +10587,11 @@ bool tool_available(const std::string& name, const SearchContext& context) {
 //   listed of similar tools in 77-96% of trials (arXiv 2505.18135, 2610.14334), and in the 2026-11 agent runs lsp
 //   (644 calls), read_file (336) and search (250, the most common first call) carried the work while repl had 2 calls.
 //   repl goes last for that reason, after the rarely needed search_bytes.
-//   SHGREP_TOOLSET=compact lists six tools: search, read_file, edit_file, lsp, files, repl. search leads because its
-//   ranked hunks carry their enclosing block, which makes it the cheapest first call; files (the rarely used listing,
-//   metadata and write operations by op) and repl stay last. A read-only session lists search, read_file and files.
+//   The default profile (SHGREP_TOOLSET unset or compact) lists investigate, search, read_file, edit_file, lsp, files
+//   and repl. investigate and search lead because their ranked hunks carry their enclosing block, which makes them the
+//   cheapest first call; files (the rarely used listing, metadata and write operations by op) and repl stay last, so a
+//   call picks its own route instead of one tool being forced. A read-only session lists investigate, search, read_file
+//   and files; SHGREP_TOOLSET=repl lists repl alone.
 Json tool_list(const SearchContext& context) {
     Json::Array tools;
     if (context.repl_only && !context.read_only) return Json::Array{repl_tool_definition(context)};

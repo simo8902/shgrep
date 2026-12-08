@@ -36,6 +36,11 @@ Json normalize_repl_shape(const Json& arguments, std::string& note);
 // written), for a batch-only repl reply. Text results are not JSON-escaped, which saves about a quarter of the reply's
 // tokens; a structured result keeps its compact JSON. nullopt when rows are not such rows.
 std::optional<std::string> repl_batch_text(const Json& rows);
+// A batch can use its shared task as the output rerank query.
+std::string repl_batch_intent(const Json& arguments);
+// Reorders evidence after the REPL has built its result, before rendering or paging.
+std::string rerank_repl_output(Json& result, const std::string& query, bool named_batch,
+                               const std::shared_ptr<std::atomic_bool>& cancelled);
 Json repl_tool_definition(const SearchContext& context);
 Json lsp_tool_definition(bool compact = false);
 Json run_lsp_tool(const Json& arguments, const SearchContext& context,

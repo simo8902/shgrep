@@ -23,6 +23,7 @@
 #include <cling/Interpreter/JITConfiguration.h>
 #include <cling/Interpreter/RuntimeOptions.h>
 #include <cling/Interpreter/Value.h>
+#include <cling/Utils/SourceNormalization.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/Process.h>
@@ -107,15 +108,6 @@ void report_cell_phase(const char* phase) {
     if (!cell_active.load()) return;
     std::lock_guard lock(channel_mutex);
     if (cell_active.load()) cell_phase(phase);
-}
-
-// Compiler and JIT errors for replies. On Windows the JIT's root causes, reported separately by ORC, come first.
-std::string error_text(llvm::Error error) {
-#if defined(_WIN32)
-    return shgrep::coff_jit::with_jit_errors(llvm::toString(std::move(error)));
-#else
-    return llvm::toString(std::move(error));
-#endif
 }
 
 #if defined(_WIN32)
@@ -536,6 +528,64 @@ CellParts split_cell(const std::string& code) {
     return {code.substr(0, head_end), code.substr(head_end), body_line};
 }
 
+// A cell body split into the inputs Cling keeps at namespace scope: a declaration ends at Cling's wrap point
+// (SourceNormalization.cpp getWrapPoint) or, when getWrapPoint does not recognize the leading declaration
+// (`auto x = ...;`), at its top-level ';'. Running each as its own input keeps a later function definition out
+// of Cling's wrapper function, where C++ forbids it. The rest is the statements, which Cling wraps as usual.
+struct SplitCell {
+    std::vector<std::string> declarations;
+    std::string statements;
+};
+
+// The first top-level ';' of a cell whose leading declaration Cling's wrap point does not recognize
+// (getWrapPoint returns 0 for `auto x = ...;`, for example): ending that declaration there keeps a function
+// definition after it out of Cling's wrapper function.
+size_t top_level_semicolon(const std::string& code, const clang::LangOptions& options) {
+    clang::Lexer lexer(clang::SourceLocation(), options, code.c_str(), code.c_str(), code.c_str() + code.size());
+    clang::Token token;
+    int braces = 0, parens = 0, squares = 0;
+    bool directive = false;
+    for (;;) {
+        lexer.LexFromRawLexer(token);
+        if (token.is(clang::tok::eof)) return std::string::npos;
+        if (token.isAtStartOfLine()) directive = token.is(clang::tok::hash);
+        if (directive) continue;
+        if (token.is(clang::tok::l_brace)) ++braces;
+        else if (token.is(clang::tok::r_brace)) { if (braces) --braces; }
+        else if (token.is(clang::tok::l_paren)) ++parens;
+        else if (token.is(clang::tok::r_paren)) { if (parens) --parens; }
+        else if (token.is(clang::tok::l_square)) ++squares;
+        else if (token.is(clang::tok::r_square)) { if (squares) --squares; }
+        else if (!braces && !parens && !squares && token.is(clang::tok::semi))
+            return static_cast<size_t>(lexer.getBufferLocation() - code.c_str());
+    }
+}
+
+SplitCell split_declarations(const std::string& code, const clang::LangOptions& options) {
+    SplitCell split;
+    std::string remaining = code;
+    for (unsigned guard = 0; guard < 64; ++guard) {
+        std::string probe = remaining;  // getWrapPoint may insert ';' after a class
+        size_t wrap = cling::utils::getWrapPoint(probe, options);
+        if (wrap == std::string::npos) break;
+        std::string declaration;
+        if (wrap == 0) {
+            // A leading declaration getWrapPoint does not recognize: end it at its own ';'.
+            wrap = top_level_semicolon(remaining, options);
+            if (wrap == std::string::npos) break;
+            declaration = remaining.substr(0, wrap);
+            remaining.erase(0, wrap);
+        } else {
+            if (wrap >= probe.size()) break;
+            declaration = probe.substr(0, wrap);
+            remaining = probe.substr(wrap);
+        }
+        split.declarations.push_back(std::move(declaration));
+    }
+    split.statements = std::move(remaining);
+    return split;
+}
+
 bool has_top_level_return(const std::string& code, const clang::LangOptions& options) {
     clang::Lexer lexer(clang::SourceLocation(), options, code.c_str(), code.c_str(), code.c_str() + code.size());
     clang::Token token;
@@ -550,6 +600,80 @@ bool has_top_level_return(const std::string& code, const clang::LangOptions& opt
         else if (token.is(clang::tok::r_brace) && braces) --braces;
         else if (!braces && token.is(clang::tok::raw_identifier) && token.getRawIdentifier() == "return") return true;
     }
+}
+
+// Cling keeps a cell's leading declarations at namespace scope: all of the cell when it starts with namespace,
+// template or extern or is a single class or function definition, else the part before its wrap point (cling
+// SourceNormalization.cpp getWrapPoint; Interpreter::process). A lambda there is not local, and C++ rejects a
+// capture-default on it ("non-local lambda expression cannot have a capture-default") although it has no local to
+// capture. This blanks the & or = of each such [&] or [=], keeping every column. Lambdas inside class bodies (a
+// default member initializer may capture this), functions, other lambdas and blocks keep theirs, and so do those in
+// top-level for/while/if/switch/do/else statements: Clang parses those as TopLevelStmtDecl, a function-like context
+// (DeclContext::isFunctionOrMethod) whose lambdas may capture the statement's own variables (for (int i : v) ...).
+std::string drop_namespace_capture_defaults(std::string code, const clang::LangOptions& options) {
+    std::string probe = code;  // getWrapPoint may append a missing ';' after a class
+    const size_t wrap = cling::utils::getWrapPoint(probe, options);
+    const size_t limit = std::min(wrap, code.size());
+    if (!limit || code.find('[') == std::string::npos) return code;
+    clang::Lexer lexer(clang::SourceLocation(), options, code.c_str(), code.c_str(), code.c_str() + code.size());
+    clang::Token token;
+    std::vector<bool> scopes;  // per open brace: namespace or extern "C" block
+    const auto at_namespace_scope = [&] {
+        return std::all_of(scopes.begin(), scopes.end(), [](bool outer) { return outer; });
+    };
+    bool directive = false, namespace_head = false, extern_head = false, linkage_head = false;
+    bool statement_start = true, control = false;  // the current namespace-scope statement is for/while/if/...
+    unsigned parens = 0;  // open ( of the current namespace-scope statement
+    // The last two tokens before the current one; previous_offset is the offset of the previous one.
+    clang::tok::TokenKind before = clang::tok::unknown, previous = clang::tok::unknown;
+    size_t previous_offset = 0;
+    for (;;) {
+        lexer.LexFromRawLexer(token);
+        if (token.is(clang::tok::eof)) break;
+        const size_t offset = static_cast<size_t>(lexer.getBufferLocation() - code.c_str()) - token.getLength();
+        if (offset >= limit) break;
+        if (token.isAtStartOfLine()) directive = token.is(clang::tok::hash);
+        if (directive) continue;
+        const bool identifier = token.is(clang::tok::raw_identifier);
+        const llvm::StringRef word = identifier ? token.getRawIdentifier() : llvm::StringRef();
+        const bool outer = at_namespace_scope();
+        if (outer && statement_start) {
+            statement_start = false;
+            control = word == "for" || word == "while" || word == "if" || word == "switch" || word == "do" ||
+                      word == "else";
+        }
+        if (token.is(clang::tok::l_brace)) {
+            const bool opens_namespace = outer && (namespace_head || linkage_head);
+            scopes.push_back(opens_namespace);
+            if (opens_namespace) statement_start = true;
+        } else if (token.is(clang::tok::r_brace)) {
+            if (!scopes.empty()) scopes.pop_back();
+            // A namespace, function or statement block ended; a lambda body inside ( ) does not end the statement.
+            if (at_namespace_scope() && !parens) {
+                statement_start = true;
+                control = false;
+            }
+        } else if (outer && token.is(clang::tok::l_paren)) {
+            ++parens;
+        } else if (outer && token.is(clang::tok::r_paren)) {
+            if (parens) --parens;
+        } else if (outer && token.is(clang::tok::semi) && !parens) {
+            statement_start = true;
+            control = false;
+        } else if (outer && !control && token.is(clang::tok::r_square) && before == clang::tok::l_square &&
+                   (previous == clang::tok::amp || previous == clang::tok::equal)) {
+            code[previous_offset] = ' ';
+        }
+        // namespace A::B {, inline namespace C {, namespace { and extern "C" { open namespace-scope blocks.
+        if (word == "namespace") namespace_head = true;
+        else if (namespace_head && !identifier && !token.is(clang::tok::coloncolon)) namespace_head = false;
+        linkage_head = extern_head && token.is(clang::tok::string_literal);
+        extern_head = word == "extern";
+        before = previous;
+        previous = token.getKind();
+        previous_offset = offset;
+    }
+    return code;
 }
 
 } // namespace
@@ -1144,6 +1268,58 @@ std::vector<std::string> missing_standard_headers(const std::string& diagnostics
     return {headers.begin(), headers.end()};
 }
 
+// Cling's "fatal error: 'zlib.h' file not found": the cell asked for a header this build does not ship. The REPL
+// provides the MSVC C++ standard library, the Windows SDK, clang/cling headers and, when configured, zlib;
+// other third-party libraries such as OpenSSL or curl are unavailable, so the cell must not retry the include.
+std::string missing_include_hint(const std::string& diagnostics) {
+    constexpr std::string_view marker = "fatal error: '";
+    std::set<std::string> names;
+    for (size_t at = diagnostics.find(marker); at != std::string::npos; at = diagnostics.find(marker, at + 1)) {
+        const size_t begin = at + marker.size();
+        const size_t end = diagnostics.find("' file not found", begin);
+        if (end == std::string::npos) continue;
+        std::string name = diagnostics.substr(begin, end - begin);
+        if (!name.empty() && name.size() <= 128 && name.find_first_of("\r\n") == std::string::npos)
+            names.insert(std::move(name));
+    }
+    if (names.empty()) return {};
+    std::string listed;
+    for (const auto& name : names) listed += (listed.empty() ? "" : ", ") + ("<" + name + ">");
+#if defined(SHGREP_HAVE_ZLIB)
+    constexpr const char* provided =
+        "it has the MSVC C++ standard library, the Windows SDK, clang/cling headers and zlib; other third-party "
+        "libraries (OpenSSL, curl and similar) are not installed";
+#else
+    constexpr const char* provided =
+        "it has the MSVC C++ standard library, the Windows SDK and clang/cling headers only, and no third-party "
+        "libraries (zlib, OpenSSL, curl and similar are not installed)";
+#endif
+    return "\nThe cell includes " + listed + ", which this C++ REPL does not provide: " + provided +
+        ". Remove the include and use the Windows API or plain C++ instead; do not retry it.";
+}
+
+// Clang's "no member named 'X' in 'shgrep::cpp::Value'": the cell guessed a JSON-library name. List the real ones,
+// so the next attempt compiles instead of guessing again.
+std::string value_member_hint(const std::string& diagnostics) {
+    constexpr std::string_view marker = "' in 'shgrep::cpp::Value'";
+    constexpr std::string_view prefix = "no member named '";
+    std::set<std::string> names;
+    for (size_t at = diagnostics.find(marker); at != std::string::npos; at = diagnostics.find(marker, at + 1)) {
+        const size_t begin = diagnostics.rfind(prefix, at);
+        if (begin == std::string::npos) continue;
+        const size_t name = begin + prefix.size();
+        if (name < at && at - name <= 128 && diagnostics.find_first_of("'\r\n", name) == at)
+            names.insert(diagnostics.substr(name, at - name));
+    }
+    if (names.empty()) return {};
+    std::string listed;
+    for (const auto& name : names) listed += (listed.empty() ? "" : ", ") + name;
+    return "\nshgrep::cpp::Value has no " + listed + ". It has [\"field\"], [size_t{index}], get(key, fallback), "
+        "contains(key), array(), string(), integer(), number() (double), boolean(), size(), dump(), dump(indent), "
+        "is_null(), is_boolean(), is_number(), is_number_integer(), is_number_float(), is_string(), is_array(), "
+        "is_object(); .data is the underlying shgrep::Json.";
+}
+
 } // namespace
 
 namespace {
@@ -1200,7 +1376,11 @@ std::filesystem::path unpack_headers(llvm::vfs::FileSystem& filesystem, const st
         return text;
     };
     const std::string prefix = folded(utf8_path(mount.lexically_normal())) + "/";
-    for (const char* name : {"llvm/lib/clang/" SHGREP_LLVM_VERSION_MAJOR "/include", "cling/include"}) {
+    std::vector<std::string> trees = {"llvm/lib/clang/" SHGREP_LLVM_VERSION_MAJOR "/include", "cling/include"};
+#if defined(SHGREP_HAVE_ZLIB)
+    trees.emplace_back("zlib/include");
+#endif
+    for (const std::string& name : trees) {
         const auto source = mount / std::filesystem::u8path(name);
         std::error_code walk;
         for (llvm::vfs::recursive_directory_iterator it(filesystem, utf8_path(source), walk), end;
@@ -1224,6 +1404,10 @@ std::filesystem::path unpack_headers(llvm::vfs::FileSystem& filesystem, const st
     }
     if (!std::filesystem::is_regular_file(staging / "cling/include/cling/Interpreter/RuntimeUniverse.h"))
         throw std::runtime_error("shgrep.dat lacks Cling's runtime headers; use shgrep.dat from the same build");
+#if defined(SHGREP_HAVE_ZLIB)
+    if (!std::filesystem::is_regular_file(staging / "zlib/include/zlib.h"))
+        throw std::runtime_error("shgrep.dat lacks zlib headers; rebuild it with SHGREP_ZLIB_ROOT set");
+#endif
     if (!std::ofstream(staging / "ready")) throw unwritable(staging / "ready", "the file cannot be written");
     // A copy without its ready marker is incomplete (an interrupted unpack or a partial cleanup of the temporary
     // directory); replace it unless another worker has just published a complete one.
@@ -1368,6 +1552,11 @@ static int run_repl_worker_session() {
             arguments.push_back("-isystem");
             arguments.push_back(utf8_path(header));
         }
+#if defined(SHGREP_HAVE_ZLIB)
+        // Packed by stage_repl_runtime.cmake; the DLL itself is loaded by the JIT (repl_coff_jit.cpp).
+        arguments.push_back("-isystem");
+        arguments.push_back(utf8_path(unpacked / "zlib/include"));
+#endif
 #else
         // Clang discovers the installed native C/C++ SDK; only builtin headers are packed.
 #if defined(_LIBCPP_VERSION)
@@ -1419,6 +1608,9 @@ static int run_repl_worker_session() {
             .orc_runtime = orc_runtime,
             .vc_runtime = vc_runtime,
             .oldnames = installed.library_directories[0] / L"oldnames.lib",  // required by discover_runtime
+#if defined(SHGREP_HAVE_ZLIB)
+            .zlib_dll = directory / L"zlib1.dll",
+#endif
             .bridge = reinterpret_cast<const void*>(&shgrep_cpp_bridge),
             .cxa_atexit = &cling_cxa_atexit,
             .fatal = jit_memory_failure});
@@ -1560,30 +1752,43 @@ static int run_repl_worker_session() {
                 cling::Value value;
                 if (parts.body.find_first_not_of(" \t\r\n") != std::string::npos) {
                     report_cell_phase("compiling/executing C++ cell body");
-                    const std::string body = "#line " + std::to_string(parts.body_line) + " \"" + file + "\"\n" +
-                                             parts.body;
-                    try {
-                        run(body, &value);
-                    } catch (const std::runtime_error& error) {
-                        // A standard name used without its header: include the header as its own input, which later
-                        // cells keep, and compile the body again. A body that failed to compile never ran, so the
-                        // second attempt is its first run.
-                        if (!std::string_view(error.what()).starts_with("Parsing failed.")) throw;
-                        std::string diagnostics = output.take();
-                        const auto headers = missing_standard_headers(diagnostics);
-                        if (headers.empty()) {
-                            carried_output = std::move(diagnostics);
-                            throw;
+                    const clang::LangOptions& lang_options = owned->getCI()->getLangOpts();
+                    // A standard name used without its header: include the header as its own input, which later
+                    // cells keep, and compile the input again. An input that failed to compile never ran, so the
+                    // second attempt is its first run.
+                    const auto run_input = [&](const std::string& input, cling::Value* input_value) {
+                        try {
+                            run(input, input_value);
+                        } catch (const std::runtime_error& error) {
+                            if (!std::string_view(error.what()).starts_with("Parsing failed.")) throw;
+                            std::string diagnostics = output.take();
+                            const auto headers = missing_standard_headers(diagnostics);
+                            if (headers.empty()) {
+                                carried_output = std::move(diagnostics);
+                                throw;
+                            }
+                            std::string includes, names;
+                            for (const auto& header : headers) {
+                                includes += "#include " + header + "\n";
+                                names += (names.empty() ? "" : ", ") + header;
+                            }
+                            carried_output = "[C++ cell: added #include " + names + " and compiled the cell again]\n";
+                            report_cell_phase("adding missing standard headers to the C++ cell");
+                            run("#line 1 \"" + file + "\"\n" + includes, nullptr);
+                            run(input, input_value);
                         }
-                        std::string includes, names;
-                        for (const auto& header : headers) {
-                            includes += "#include " + header + "\n";
-                            names += (names.empty() ? "" : ", ") + header;
-                        }
-                        carried_output = "[C++ cell: added #include " + names + " and compiled the cell again]\n";
-                        report_cell_phase("adding missing standard headers to the C++ cell");
-                        run("#line 1 \"" + file + "\"\n" + includes, nullptr);
-                        run(body, &value);
+                    };
+                    const SplitCell split = split_declarations(parts.body, lang_options);
+                    size_t line = parts.body_line;
+                    for (const std::string& declaration : split.declarations) {
+                        run_input(drop_namespace_capture_defaults(
+                            "#line " + std::to_string(line) + " \"" + file + "\"\n" + declaration, lang_options), nullptr);
+                        line += static_cast<size_t>(std::count(declaration.begin(), declaration.end(), '\n'));
+                    }
+                    if (split.statements.find_first_not_of(" \t\r\n") != std::string::npos) {
+                        run_input(drop_namespace_capture_defaults(
+                            "#line " + std::to_string(line) + " \"" + file + "\"\n" + split.statements, lang_options),
+                            &value);
                     }
                 }
                 report_cell_phase("encoding and releasing C++ result");
@@ -1610,6 +1815,17 @@ static int run_repl_worker_session() {
             cell_active.store(false);
             cell_phase("collecting C++ output");
             std::string text = carried_output + output.take();
+            // "Parsing failed." alone leaves a model retrying an include this build can never provide.
+            if (const auto reported = reply.find("error");
+                reported != reply.end() && std::holds_alternative<std::string>(reported->second.value) &&
+                reported->second.string().starts_with("Parsing failed.")) {
+                std::string message = reported->second.string();
+                const std::string hint = missing_include_hint(text) + value_member_hint(text);
+                if (!hint.empty()) {
+                    reported->second = message + hint;
+                    reply["usage"] = true;  // the next call fixes it: no "tell the user" banner
+                }
+            }
             if (!rendered.empty()) {
                 if (!text.empty() && text.back() != '\n') text += '\n';
                 text += rendered;
@@ -1653,6 +1869,8 @@ std::string crash_address(const void* pointer) {
             result += "module";
         result += formatted;
         result += ')';
+    } else if (const std::string symbol = shgrep::coff_jit::describe_jit_address(pointer); !symbol.empty()) {
+        result += " (JIT " + symbol + ')';  // cell code lies in no module
     }
     return result;
 }

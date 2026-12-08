@@ -305,6 +305,7 @@ struct DotnetProjects::State {
     std::string fingerprint;
     bool partial = false, syntax_only = false, over_budget = false;
     std::vector<std::string> blockers;
+    mutable Paths unresolved;  // references a closure met that the catalogue does not hold; reported, not thrown
     size_t unevaluated = 0;
     fs::path focus;
     std::string focus_revision;
@@ -339,7 +340,7 @@ struct DotnetProjects::State {
             const auto& path = queue[at];
             if (!result.insert(path).second) continue;
             const auto found = catalog.find(path);
-            if (found == catalog.end()) throw std::runtime_error("project reference is not catalogued: " + utf8_path(path));
+            if (found == catalog.end()) { unresolved.insert(path); continue; }
             for (const auto& reference : found->second.references) queue.push_back(reference);
         }
         return result;
@@ -499,6 +500,7 @@ DotnetProjects::Plan DotnetProjects::prepare(const SearchContext& context, const
     auto& state = *state_;
     auto now = Clock::now();
     state.discovery_memo.clear();
+    state.unresolved.clear();
     const auto compiles_focus = [&](const State::Project& project) {
         return focus && project.error.empty() && !project.revision.empty() && project.compile.contains(focus->path);
     };
@@ -866,6 +868,11 @@ DotnetProjects::Plan DotnetProjects::prepare(const SearchContext& context, const
         active = active_closure();
     }
     state.over_budget = active.size() > project_budget;
+    if (!state.unresolved.empty()) {
+        state.partial = true;
+        for (const auto& path : state.unresolved)
+            if (state.blockers.size() < 5) state.blockers.push_back(utf8_path(path) + ": project reference is not catalogued");
+    }
     std::vector<fs::path> selected;
     std::string fingerprint;
     for (const auto& path : active) {

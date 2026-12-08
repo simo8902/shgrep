@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include <cstdint>
 #include <atomic>
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -26,11 +27,20 @@ struct Ranked {
     double rerank_score = 0;    // the reranker's relevance score when reranked
 };
 
-// Routine reranker failures carry their retry classification without exception matching.
-struct RerankFailure {
+// A reranker request failure: the reason and whether the server was unreachable.
+struct LoopbackFailure {
     std::string message;
-    bool unreachable = false; // Only failures before the request is sent start the retry pause.
+    bool unreachable = false;
 };
+
+// HTTP on 127.0.0.1 with no proxy, redirects, cookies or credentials.
+// A null body selects GET. Otherwise POST sends the supplied JSON.
+std::expected<std::string, LoopbackFailure> request_loopback_json(
+    uint32_t port, const wchar_t* path, const std::string* body,
+    std::chrono::steady_clock::time_point deadline,
+    const std::shared_ptr<std::atomic_bool>& cancelled, int& status);
+
+using RerankFailure = LoopbackFailure;
 
 // Most matches a ranked search collects before ranking (SHGREP_RANK_SCAN_LIMIT, default 50000, 0 = no limit), so one
 // loose pattern in a very large tree cannot make ranking hold millions of hits. UINT32_MAX when unlimited.
@@ -44,14 +54,14 @@ std::string related_identifier_pattern(std::string_view pattern, bool literal);
 //   split at _ and camelCase, instruction words ignored;
 //   ties keep scan order. At most SHGREP_RANK_PER_FILE (default 3, 0 = no cap) candidates per file and at most
 //   SHGREP_RANK_RETURN (default 10, 0 = all) in total are returned, best first.
-// CONTRACT: optional reranker, off unless SHGREP_RERANK_PORT is set to a nonzero port (unset or 0 = keyword order
-//   only). A llama-server started with --reranking on 127.0.0.1:SHGREP_RERANK_PORT scores the best
-//   SHGREP_RERANK_POOL (default 24, 0 = all) keyword candidates in one POST /v1/rerank, and they return in its order.
-//   When it is unreachable, slow (SHGREP_RERANK_BUDGET_MS, default 3000) or answers badly, rank() returns BM25
-//   keyword order and report() carries rerank_error, which the search states in its ranking note.
-//   When it cannot be reached at all (refused or failed connect), later searches in this process skip it for
-//   SHGREP_RERANK_RETRY_MS (default 60000, 0 = try every search) and say so in rerank_error; a success clears that.
-//   Searches can be cancelled during reranking; HTTP attempts share the remaining request and reranking budgets.
+// CONTRACT: the reranker is required. The GPU build scores the best SHGREP_RERANK_POOL (default 24, 0 = all)
+//   keyword candidates in one Loom embedding pass and returns them in its order; the portable build can use a
+//   service on 127.0.0.1:SHGREP_RERANK_PORT (POST /v1/rerank). A failure to reach or parse the reranker, or a
+//   budget overrun (SHGREP_RERANK_BUDGET_MS, default 3000), fails rank(): there is no keyword-only fallback.
+//   rank() also fails for any tool call that starts while Loom is not working (embed.hpp require_loom).
+//   Every reranked candidate below SHGREP_RERANK_MIN (default 0, cosine range -1..1) is dropped in the GPU build.
+//   report() carries rerank_hard, rerank_min and rerank_dropped. Searches can be cancelled during reranking;
+//   HTTP attempts share the remaining request and reranking budgets.
 class Ranker {
 public:
     explicit Ranker(std::string intent);
@@ -75,21 +85,31 @@ public:
     using DenseScorer = std::move_only_function<std::vector<double>(const std::vector<RankCandidate>&,
                                                           const std::shared_ptr<std::atomic_bool>&)>;
     void set_dense(DenseScorer scorer, double weight) { dense_ = std::move(scorer); dense_weight_ = weight; }
-    // Empty when the reranker answers a two-document request correctly; otherwise why it is not used (informational:
-    // ranked searches then use BM25 keyword order).
+    // Portable build only: empty when the reranker is off or answers a two-document request; otherwise why it is
+    // not working. The GPU build returns empty here because require_loom reports Loom before every tool call.
     std::string check_reranker(const std::shared_ptr<std::atomic_bool>& cancelled = {});
+    // Reorder already-built REPL evidence without filtering it through search's BM25 candidate pool. The hard
+    // policy applies: low scores are dropped and a reranker failure is returned to the caller.
+    std::expected<std::vector<Ranked>, RerankFailure> rerank_output(
+        const std::vector<RankCandidate>& candidates, const std::shared_ptr<std::atomic_bool>& cancelled);
 private:
+    std::expected<void, RerankFailure> configured_rerank(
+        const std::vector<RankCandidate>& candidates, std::vector<Ranked>& ranked,
+        const std::shared_ptr<std::atomic_bool>& cancelled, const char* model = nullptr);
     std::expected<void, RerankFailure> rerank(const std::vector<RankCandidate>& candidates, std::vector<Ranked>& ranked,
-                const std::shared_ptr<std::atomic_bool>& cancelled);
+                const std::shared_ptr<std::atomic_bool>& cancelled, const char* model = nullptr);
+    void apply_rerank_filter(std::vector<Ranked>& ranked);
     std::string intent_;
     uint32_t return_limit_ = 10, per_file_ = 3;
-    uint32_t rerank_port_ = 0, rerank_pool_ = 24, rerank_budget_ms_ = 3000, rerank_retry_ms_ = 60000;
+    uint32_t rerank_port_ = 0, rerank_pool_ = 24, rerank_budget_ms_ = 3000;
+    double rerank_min_ = 0.0;  // SHGREP_RERANK_MIN: reranked candidates below this score are dropped
+    bool hard_ = false;        // GPU build: filter reranked candidates below rerank_min_ (no soft switch)
     bool rerank_port_set_ = false;  // SHGREP_RERANK_PORT is present in the environment (for the "off" note)
     bool folder_diversity_ = false;
     // No candidate scored above zero for the intent (and no meaning scorer): the order is scan order (#120).
     bool unscored_ = false;
-    uint64_t candidates_ = 0, returned_ = 0, reranked_ = 0, rerank_ms_ = 0;
-    std::string mode_ = "keyword", rerank_error_;
+    uint64_t candidates_ = 0, returned_ = 0, reranked_ = 0, rerank_dropped_ = 0, rerank_ms_ = 0;
+    std::string mode_ = "keyword";
     DenseScorer dense_;
     double dense_weight_ = 0.9;
 };

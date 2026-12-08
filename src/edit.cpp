@@ -230,6 +230,20 @@ public:
         }
         return out;
     }
+    // Edits match LF text (LogicalText), so a regex \r or \x0d never matches; a failure message says so.
+    std::string no_match_hint() const {
+        if (!regex_) return {};
+        for (size_t at = 0; at < needle_.size(); ++at) {
+            if (needle_[at] != '\\') continue;
+            const std::string_view escape = std::string_view(needle_).substr(at + 1);
+            if (escape.starts_with("r") || escape.starts_with("x0d") || escape.starts_with("x0D") ||
+                escape.starts_with("x{d}") || escape.starts_with("x{D}") || escape.starts_with("x{0d}") ||
+                escape.starts_with("x{0D}"))
+                return "; edits match text with \\n line ends, so a regex \\r never matches: write \\n instead";
+            ++at;  // skip the escaped character, so \\r (an escaped backslash, then r) is not a carriage return
+        }
+        return {};
+    }
 };
 
 std::string occurrence_lines(const std::string& text, const std::vector<Occurrence>& occurrences,
@@ -257,9 +271,10 @@ void reject_fields(const Json& args, std::initializer_list<const char*> fields) 
     for (const char* key : fields) if (args.get(key)) fail(std::string(key) + " is not valid for this edit operation");
 }
 
-std::string line_edit(const SourceText& source, const Json& args, const std::string& operation,
-                      const Control& control) {
-    const std::string& text = source.text;
+// Raw byte span [begin, end) of the lines a line edit changes: lines start_line..end_line with their line breaks, or
+// for insert_at_line the empty span where `line` starts (EOF allowed).
+std::pair<size_t, size_t> line_span(const std::string& text, const Json& args, const std::string& operation,
+                                    const Control& control) {
     const bool insertion = operation == "insert_at_line";
     const int64_t first = number(args, insertion ? "line" : "start_line", 0);
     const int64_t last = insertion ? first : number(args, "end_line", 0);
@@ -285,6 +300,14 @@ std::string line_edit(const SourceText& source, const Json& args, const std::str
             end = next == std::string::npos ? text.size() : next + 1;
         }
     }
+    return {begin, end};
+}
+
+std::string line_edit(const SourceText& source, const Json& args, const std::string& operation,
+                      const Control& control) {
+    const std::string& text = source.text;
+    const bool insertion = operation == "insert_at_line";
+    const auto [begin, end] = line_span(text, args, operation, control);
     std::string replacement;
     if (operation != "delete_lines") {
         if (!args.get("new_text")) fail("line insertion/replacement requires new_text");
@@ -565,7 +588,7 @@ std::string scoped_content_edit(const SourceText& source, size_t begin, size_t e
         logical.eol = "\r";
     const Pattern pattern(args, control);
     const auto occurrences = pattern.find(logical.text);
-    if (occurrences.empty()) fail("no occurrences inside the selected symbol; nothing written");
+    if (occurrences.empty()) fail("no occurrences inside the selected symbol" + pattern.no_match_hint() + "; nothing written");
     if (!flag(args, "allow_multiple_occurrences") && occurrences.size() != 1) {
         uint64_t first_line = 1;
         for (size_t at = 0; at < begin; ++at) {
@@ -633,7 +656,34 @@ std::string outside_content_edit(const SourceText& source,
         }
         return false;
     };
+    // Names the first protected symbol a blocked span overlaps, so the next attempt can narrow instead of guessing.
+    const auto symbol_lines = [&](size_t begin, size_t end) {
+        const auto line_of = [&](size_t at) {
+            uint64_t line = 1;
+            for (size_t k = 0; k < at && k < source.text.size(); ++k) {
+                if ((k & 1023) == 0) control.check();
+                const char c = source.text[k];
+                if (c == '\n' || (c == '\r' && (k + 1 == source.text.size() || source.text[k + 1] != '\n'))) ++line;
+            }
+            return line;
+        };
+        for (const auto& [start, stop] : protected_ranges)
+            if (begin < stop && start < end)
+                return " (symbol lines " + std::to_string(line_of(start)) + "-" +
+                       std::to_string(line_of(stop ? stop - 1 : stop)) + ")";
+        return std::string{};
+    };
     const std::string operation = arg(args, "operation");
+    if (operation == "delete_lines") {
+        // A code file's lines outside every protected symbol (blank lines, stray comments between symbols) may be
+        // deleted by line number; a range that touches a symbol is refused whole.
+        const auto [begin, end] = line_span(source.text, args, operation, control);
+        if (blocked(begin, end))
+            fail("lines " + std::to_string(number(args, "start_line", 0)) + "-" + std::to_string(number(args, "end_line", 0)) +
+                 " overlap a protected symbol" + symbol_lines(begin, end) +
+                 "; delete only lines outside symbols, or edit inside the symbol with replace_in_symbol; nothing written");
+        return line_edit(source, args, operation, control);
+    }
     if (operation == "insert_outside_symbols") {
         const int64_t line = number(args, "line", 0);
         if (line < 1 || line > INT32_MAX) fail("line must be a 1-based source line");
@@ -668,34 +718,19 @@ std::string outside_content_edit(const SourceText& source,
                     contained = true;
                     break;
                 }
-            if (!contained) {
-                // Name where, so the next attempt can narrow the needle instead of guessing.
-                const auto line_of = [&](size_t at) {
-                    uint64_t line = 1;
-                    for (size_t k = 0; k < at && k < source.text.size(); ++k) {
-                        if ((k & 1023) == 0) control.check();
-                        const char c = source.text[k];
-                        if (c == '\n' || (c == '\r' && (k + 1 == source.text.size() || source.text[k + 1] != '\n'))) ++line;
-                    }
-                    return line;
-                };
-                std::string symbol_lines;
-                for (const auto& [start, end] : protected_ranges)
-                    if (first < end && start < last) {
-                        symbol_lines = " (symbol lines " + std::to_string(line_of(start)) + "-" +
-                                       std::to_string(line_of(end ? end - 1 : end)) + ")";
-                        break;
-                    }
+            if (!contained)
                 fail("match" + occurrence_lines(logical.text, {match}, 1, control) + " crosses a protected symbol" +
-                     symbol_lines + "; every match is checked, so narrow the needle to text outside symbols only "
-                     "(for a blank line, the line breaks around it), or edit inside the symbol with replace_in_symbol; "
-                     "nothing written");
-            }
+                     symbol_lines(first, last) + "; every match is checked, so narrow the needle to text outside "
+                     "symbols only (a blank line between symbols: edit.delete_lines with its line number), or edit "
+                     "inside the symbol with replace_in_symbol; nothing written");
             continue;
         }
         eligible.push_back(match);
     }
-    if (eligible.empty()) fail("no occurrences outside protected symbols; nothing written");
+    if (eligible.empty())
+        fail(matches.empty() ? "no occurrences in the file" + pattern.no_match_hint() + "; nothing written"
+                             : "every occurrence" + occurrence_lines(logical.text, matches, 1, control) +
+                               " is inside a protected symbol; edit it with replace_in_symbol; nothing written");
     if (!flag(args, "allow_multiple_occurrences") && eligible.size() != 1)
         fail("expression matches " + std::to_string(eligible.size()) +
              " occurrences outside symbols" + occurrence_lines(logical.text, eligible, 1, control) +
@@ -945,7 +980,7 @@ Json content_edit(const Json& args, const SearchContext& context,
         for (const auto& plan : plans) remember_read_snapshot(context, plan.before.path, plan.before.sha256);
         return Json::Object{{"text", "Dry run, nothing written.\n" + preview}, {"access_note", fallback_notice}};
     }
-    if (!count) fail("no occurrences found; nothing written" + (skipped ? " (some files were unreadable, binary, or oversized)" : std::string()) +
+    if (!count) fail("no occurrences found" + pattern.no_match_hint() + "; nothing written" + (skipped ? " (some files were unreadable, binary, or oversized)" : std::string()) +
                      (skipped_lsp ? "; skipped " + std::to_string(skipped_lsp) + " programming/XML files that require LSP" : std::string()));
     if (!bulk && !allow_multiple && count > 1)
         fail("expression matches " + std::to_string(count) + " occurrences" +
